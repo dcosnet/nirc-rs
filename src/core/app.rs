@@ -505,106 +505,62 @@ impl App {
         true
     }
 
-    /// Pick the next tab for a Ctrl-N press, using the naim-style priority
-    /// order described in [`TabTier`].
+    /// Pick the next tab for a Ctrl-N press, walking the open tabs in static
+    /// **insertion order** — the simplest, most predictable cycle.
     ///
-    /// Rules:
-    /// - All protocols are mixed together (matches the original naim "next
-    ///   active window regardless of origin protocol" behaviour).
-    /// - Tabs are ranked into three tiers: Unread > Conversed > Inert.
-    /// - Within a tier, more recently active tabs come first; ties defaults
-    ///   to insertion order so the cycle is stable.
-    /// - Returns the original `from_idx` unchanged if there is only one tab
-    ///   (or zero), so Ctrl-N is a no-op rather than a confusing self-jump.
+    /// The previous implementation ranked tabs into priority tiers (Unread /
+    /// Conversed / Inert) sorted by recent activity. While that matched naim
+    /// semantics on paper, in practice the activity-based reordering made
+    /// Ctrl-N feel non-deterministic: the same keypress could land on a
+    /// different tab each time depending on which channel received a message
+    /// most recently. Users reported being unable to build muscle memory for
+    /// "Ctrl-N three times gets me to #sourcemage".
     ///
-    /// The returned index is the tab to switch *to* — callers are responsible
-    /// for actually calling `switch_tab` and updating any scroll / prev-tab
-    /// bookkeeping they keep outside `App`.
+    /// The new behaviour is a plain round-robin through the tab list in the
+    /// order tabs were created. Tabs that fail `is_cyclable()` (unjoined IRC
+    /// channels, hidden server tabs) are skipped, but the relative order of
+    /// the remaining tabs is preserved.
+    ///
+    /// Returns the original `from_idx` unchanged if there is only one
+    /// cyclable tab (or zero), so Ctrl-N is a no-op rather than a confusing
+    /// self-jump.
     pub fn next_tab_by_priority(&self, from_idx: usize) -> usize {
         let count = self.tabs.len();
         if count <= 1 {
             return from_idx;
         }
-        // Build (tier, last_activity_descending_key, original_idx) tuples.
-        // For the "most recent first" ordering within a tier we sort by
-        // last_activity descending — but `Option<Instant>` sorts None-first
-        // ascending, so to get Some-first-descending we use the negated
-        // duration-since-epoch as the sort key. None maps to u128::MAX so
-        // it sorts last (oldest possible), and within `Inert` tier every
-        // tab has None so they tie and defaults to insertion order.
-        //
-        // Filter out non-cyclable tabs (IRC channels the user hasn't
-        // joined). This keeps Ctrl-N inside the user's actual conversation
-        // surface — no bouncing through channels we only have a server reply
-        // about. The current tab (`from_idx`) is always included even if it
-        // is not cyclable, so the cycle position is well-defined and we can
-        // still compute a "next" relative to it.
-        let now = Instant::now();
-        let mut ranked: Vec<(TabTier, u128, usize)> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .filter(|(i, t)| *i == from_idx || t.is_cyclable())
-            .map(|(i, t)| {
-                let tier = t.ctrl_n_tier();
-                // For Some(inst), use nanos-since-now (smaller = more recent).
-                // For None, use u128::MAX so it sorts last within its tier.
-                let age_nanos = t
-                    .last_activity
-                    .map(|inst| now.duration_since(inst).as_nanos())
-                    .unwrap_or(u128::MAX);
-                (tier, age_nanos, i)
-            })
+        // Build the ordered list of cyclable tab indices, preserving
+        // insertion order. The current tab is always included so we have a
+        // well-defined "next" relative to it.
+        let cyclable: Vec<usize> = (0..count)
+            .filter(|&i| i == from_idx || self.tabs[i].is_cyclable())
             .collect();
-        if ranked.is_empty() {
+        if cyclable.len() <= 1 {
             return from_idx;
         }
-        // Sort: tier ascending (Unread < Conversed < Inert), then age ascending
-        // (more recent = smaller age = first), then original index ascending
-        // for stable tie-breaking.
-        ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-
-        // Find the current tab's position in the ranked list.
-        let cur_pos = ranked
-            .iter()
-            .position(|(_, _, idx)| *idx == from_idx)
-            .unwrap_or(0);
-        let next_pos = (cur_pos + 1) % ranked.len();
-        ranked[next_pos].2
+        // Find the current tab's position in the cyclable list and advance
+        // by one (wrapping). Linear scan is fine — tab counts are small.
+        let cur_pos = cyclable.iter().position(|&i| i == from_idx).unwrap_or(0);
+        let next_pos = (cur_pos + 1) % cyclable.len();
+        cyclable[next_pos]
     }
 
-    /// Previous tab in priority order (Ctrl-P). Same ranking as
-    /// `next_tab_by_priority` but cycles backwards.
+    /// Previous tab in static insertion order (Ctrl-P). Same simple
+    /// round-robin as `next_tab_by_priority`, but cycles backwards.
     pub fn prev_tab_by_priority(&self, from_idx: usize) -> usize {
         let count = self.tabs.len();
         if count <= 1 {
             return from_idx;
         }
-        let now = Instant::now();
-        let mut ranked: Vec<(TabTier, u128, usize)> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .filter(|(i, t)| *i == from_idx || t.is_cyclable())
-            .map(|(i, t)| {
-                let tier = t.ctrl_n_tier();
-                let age_nanos = t
-                    .last_activity
-                    .map(|inst| now.duration_since(inst).as_nanos())
-                    .unwrap_or(u128::MAX);
-                (tier, age_nanos, i)
-            })
+        let cyclable: Vec<usize> = (0..count)
+            .filter(|&i| i == from_idx || self.tabs[i].is_cyclable())
             .collect();
-        if ranked.is_empty() {
+        if cyclable.len() <= 1 {
             return from_idx;
         }
-        ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-        let cur_pos = ranked
-            .iter()
-            .position(|(_, _, idx)| *idx == from_idx)
-            .unwrap_or(0);
-        let prev_pos = if cur_pos == 0 { ranked.len() - 1 } else { cur_pos - 1 };
-        ranked[prev_pos].2
+        let cur_pos = cyclable.iter().position(|&i| i == from_idx).unwrap_or(0);
+        let prev_pos = if cur_pos == 0 { cyclable.len() - 1 } else { cur_pos - 1 };
+        cyclable[prev_pos]
     }
 
     /// Collect the last N unique senders (non-own, non-empty) from the
@@ -703,17 +659,15 @@ mod tests {
 
     #[test]
     fn next_tab_by_priority_conversed_ranked_above_inert() {
-        // Three tabs, three protocols. The Matrix tab has had a conversation,
-        // the IRC and ADC tabs have not. The Matrix tab is the only one in
-        // the Unread tier, so it ranks first.
+        // After the revert to static insertion-order cycling, this test now
+        // documents the new behaviour: Ctrl-N walks tabs in the order they
+        // were created, regardless of conversation state. From the ADC tab
+        // (idx 2), the next position wraps to 0 → IRC status (idx 0), NOT
+        // the Matrix tab. The Matrix tab is reached on the *next* Ctrl-N.
         //
-        // Ranked: [(Unread, ~0, 1), (Inert, MAX, 0), (Inert, MAX, 2)]
-        //
-        // From the ADC inert tab (idx 2, position 2 in ranked), the next
-        // position wraps to 0 → Matrix (idx 1). This proves BOTH:
-        //   - "regardless of origin protocol" (ADC → Matrix crossing protocols)
-        //   - "prior convos as priority over non conversed channels"
-        //     (skips the IRC inert tab to reach the Matrix conversed tab)
+        // This is intentional: predictable muscle-memory beats smart
+        // reordering. Users reported the priority-tier system felt
+        // non-deterministic.
         let mut app = app_with_tabs(&[
             (ProtocolType::Irc, "irc-status", true),
             (ProtocolType::Matrix, "#matrix-room", false),
@@ -721,14 +675,25 @@ mod tests {
         ]);
         push_text(&mut app, 1, "alice", "hello from matrix");
 
-        assert_eq!(app.next_tab_by_priority(2), 1,
-            "from inert ADC, Ctrl-N should wrap to conversed Matrix, not inert IRC");
+        // From ADC (idx 2), Ctrl-N wraps to idx 0 (IRC status).
+        assert_eq!(app.next_tab_by_priority(2), 0,
+            "Ctrl-N now uses insertion order: from ADC, next is IRC status");
+        // From IRC status (idx 0), Ctrl-N goes to Matrix (idx 1).
+        assert_eq!(app.next_tab_by_priority(0), 1);
+        // From Matrix (idx 1), Ctrl-N goes to ADC (idx 2).
+        assert_eq!(app.next_tab_by_priority(1), 2);
     }
 
     #[test]
     fn next_tab_by_priority_unread_beats_conversed() {
-        // Two conversed+read tabs and one with a fresh unread message.
-        // The unread tab should rank highest.
+        // After the revert to insertion-order cycling, the unread/conversed
+        // distinction no longer affects Ctrl-N ordering. From #a (idx 0),
+        // Ctrl-N goes to #b (idx 1) — the next tab in insertion order —
+        // even though #c has the unread message.
+        //
+        // The winlist still highlights unread tabs (via the unread_count()
+        // display in the side panel), so the user can see which channels
+        // need attention without Ctrl-N bouncing them around.
         let mut app = app_with_tabs(&[
             (ProtocolType::Irc, "#a", false),
             (ProtocolType::Irc, "#b", false),
@@ -743,17 +708,15 @@ mod tests {
         app.mark_tab_read(1);
         // #c still has unread=1.
 
-        // Ranked: [(Unread, age_c, 2), (Conversed, age_b, 1), (Conversed, age_a, 0)]
-        //
-        // From #a (idx 0, position 2 in ranked), next_pos = 0 → #c (idx 2).
-        // This proves the Unread tier wins over the Conversed tier even when
-        // the conversed tab was more recently active than #a.
-        assert_eq!(app.next_tab_by_priority(0), 2);
+        // Insertion-order cycle: 0 → 1 → 2 → 0.
+        assert_eq!(app.next_tab_by_priority(0), 1);
+        assert_eq!(app.next_tab_by_priority(1), 2);
+        assert_eq!(app.next_tab_by_priority(2), 0);
     }
 
     #[test]
     fn next_tab_by_priority_wraps_around() {
-        // All conversed, all read. Cycle should wrap cleanly.
+        // All conversed, all read. Cycle should wrap cleanly in insertion order.
         let mut app = app_with_tabs(&[
             (ProtocolType::Irc, "#x", false),
             (ProtocolType::Matrix, "#y", false),
@@ -767,13 +730,14 @@ mod tests {
         app.mark_tab_read(1);
         app.mark_tab_read(2);
 
-        // All three are Conversed-tier (no unread). Most-recent-first by
-        // last_activity: #z (idx 2) is newest, then #y (idx 1), then #x (idx 0).
-        // Ranked = [(C, age_z, 2), (C, age_y, 1), (C, age_x, 0)]
-        // Cycle from idx 2 → 1 → 0 → 2 (wraps).
-        assert_eq!(app.next_tab_by_priority(2), 1);
-        assert_eq!(app.next_tab_by_priority(1), 0);
-        assert_eq!(app.next_tab_by_priority(0), 2);
+        // Insertion order: 0 → 1 → 2 → 0 (wraps).
+        assert_eq!(app.next_tab_by_priority(0), 1);
+        assert_eq!(app.next_tab_by_priority(1), 2);
+        assert_eq!(app.next_tab_by_priority(2), 0);
+        // Reverse direction (Ctrl-P) wraps the other way.
+        assert_eq!(app.prev_tab_by_priority(0), 2);
+        assert_eq!(app.prev_tab_by_priority(1), 0);
+        assert_eq!(app.prev_tab_by_priority(2), 1);
     }
 
     #[test]
@@ -794,11 +758,9 @@ mod tests {
         // All read.
         for i in 0..4 { app.mark_tab_read(i); }
 
-        // All Conversed-tier. Most recent is idx 3 (#dsc, Discord), then 2, 1, 0.
-        // Ranked = [(C, age_3, 3), (C, age_2, 2), (C, age_1, 1), (C, age_0, 0)]
-        // From #irc (idx 0, position 3), next_pos = 0 → idx 3 (#dsc, Discord).
+        // Insertion order: from idx 0 (IRC), next is idx 1 (Matrix).
         let next = app.next_tab_by_priority(0);
-        assert_ne!(next, 0, "Ctrl-N must advance");
+        assert_eq!(next, 1, "Ctrl-N from IRC lands on Matrix (insertion order)");
         let proto = app.tab_at(next).unwrap().protocol;
         assert!(matches!(proto, ProtocolType::Matrix | ProtocolType::BitChat | ProtocolType::Discord),
             "Ctrl-N from IRC must land on a different protocol's tab; got {:?}", proto);

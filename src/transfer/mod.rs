@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use sha2::{Digest, Sha256};
 use std::path::Path;
+use std::time::Instant;
 use tokio::sync::mpsc;
 
 pub mod engine;
@@ -70,15 +71,78 @@ fn human_bytes(b: u64) -> String {
     else { format!("{b} B") }
 }
 
-pub struct TransferManager { transfers: DashMap<TransferId, FileTransfer>, tx: mpsc::Sender<ChatMessage> }
+/// Compact bandwidth + active-transfer summary suitable for the TUI's
+/// top-right corner display. Computed by [`TransferManager::summary`]
+/// by sampling `bytes_transferred` over time.
+///
+/// The summary is intended to fit in roughly 30 display columns:
+///   `↓1.2MB/s ↑0.5MB/s file.zip 45%`
+///
+/// When there are no active transfers, all fields are zero/empty and the
+/// TUI falls back to displaying the client name ("nirc") instead.
+#[derive(Debug, Clone, Default)]
+pub struct TransferSummary {
+    /// Aggregate download rate across all active Receive transfers, in bytes/sec.
+    pub total_dl_bps: f64,
+    /// Aggregate upload rate across all active Send transfers, in bytes/sec.
+    pub total_ul_bps: f64,
+    /// Filename of the transfer currently moving the most data (highest bps).
+    /// Empty when no transfers are active.
+    pub top_filename: String,
+    /// Progress percentage (0.0–100.0) of the top transfer.
+    pub top_pct: f64,
+    /// Number of active downloads (Receive direction, Active or Pending state).
+    pub active_downloads: usize,
+    /// Number of active uploads (Send direction, Active or Pending state).
+    pub active_uploads: usize,
+}
+
+impl TransferSummary {
+    /// True when there are no active transfers — caller should fall back
+    /// to displaying the client name instead of the bandwidth line.
+    pub fn is_empty(&self) -> bool {
+        self.active_downloads == 0 && self.active_uploads == 0
+    }
+
+    /// Format the download rate as a compact human-readable string.
+    /// Examples: `0 B/s`, `1.2 KiB/s`, `4.5 MiB/s`.
+    pub fn fmt_dl_rate(&self) -> String {
+        format!("{}/s", human_bytes(self.total_dl_bps as u64))
+    }
+
+    /// Format the upload rate as a compact human-readable string.
+    pub fn fmt_ul_rate(&self) -> String {
+        format!("{}/s", human_bytes(self.total_ul_bps as u64))
+    }
+}
+
+pub struct TransferManager {
+    transfers: DashMap<TransferId, FileTransfer>,
+    tx: mpsc::Sender<ChatMessage>,
+    /// Per-transfer rate sampling state: (last_bytes, last_sample_time).
+    /// Used by `summary()` to compute bytes/sec by comparing the current
+    /// `bytes_transferred` to the previous sample. Entries are removed
+    /// when the corresponding transfer leaves the Active state.
+    rate_samples: DashMap<TransferId, (u64, Instant)>,
+}
 
 // DashMap doesn't implement Clone directly; we use Arc internally in practice.
 // For testing convenience, provide a method to get a handle sharing the same map.
 impl TransferManager {
-    pub fn new(tx: mpsc::Sender<ChatMessage>) -> Self { Self { transfers: DashMap::new(), tx } }
+    pub fn new(tx: mpsc::Sender<ChatMessage>) -> Self {
+        Self {
+            transfers: DashMap::new(),
+            tx,
+            rate_samples: DashMap::new(),
+        }
+    }
     /// Get a clone-like handle for sharing across tasks (in real usage, wrap in Arc).
     pub fn clone_ref(&self) -> Self {
-        Self { transfers: self.transfers.clone(), tx: self.tx.clone() }
+        Self {
+            transfers: self.transfers.clone(),
+            tx: self.tx.clone(),
+            rate_samples: self.rate_samples.clone(),
+        }
     }
     pub fn queue_send(&self, protocol: ProtocolType, peer: &str, filepath: &Path) -> anyhow::Result<TransferId> {
         let (transfer, id) = FileTransfer::new_send(protocol, peer, filepath, &self.tx)?;
@@ -93,7 +157,14 @@ impl TransferManager {
         if let Some(mut t) = self.transfers.get_mut(id) {
             t.state = state;
             if matches!(state, TransferState::Active) && t.started_at.is_none() { t.started_at = Some(Utc::now()); }
-            if matches!(state, TransferState::Complete | TransferState::Failed | TransferState::Cancelled) { t.finished_at = Some(Utc::now()); }
+            if matches!(state, TransferState::Complete | TransferState::Failed | TransferState::Cancelled) {
+                t.finished_at = Some(Utc::now());
+                // Clean up rate-sampling state — we won't sample a finished
+                // transfer again, and leaving stale entries would leak
+                // memory on long-running sessions with many transfers.
+                drop(t);
+                self.rate_samples.remove(id);
+            }
         }
     }
     pub fn update_progress(&self, id: &TransferId, bytes: u64) { if let Some(mut t) = self.transfers.get_mut(id) { t.bytes_transferred = bytes; } }
@@ -136,8 +207,75 @@ impl TransferManager {
         (dl, ul)
     }
     pub fn remove(&self, id: &TransferId) -> bool {
-        if let Some(t) = self.transfers.get(id) { if matches!(t.state, TransferState::Complete | TransferState::Failed | TransferState::Cancelled) { drop(t); self.transfers.remove(id); return true; } }
+        if let Some(t) = self.transfers.get(id) { if matches!(t.state, TransferState::Complete | TransferState::Failed | TransferState::Cancelled) { drop(t); self.transfers.remove(id); self.rate_samples.remove(id); return true; } }
         false
     }
+
+    /// Compute a bandwidth + active-transfer summary by sampling current
+    /// `bytes_transferred` against the previous sample (stored in
+    /// `rate_samples`). The first call for a given transfer records its
+    /// baseline and returns 0 bps; subsequent calls compute the delta
+    /// over the elapsed time.
+    ///
+    /// This is the data source for the TUI's top-right bandwidth monitor
+    /// (replacing the static "nirc" label). It's cheap to call (one
+    /// DashMap iteration + one update per active transfer) and intended
+    /// to be invoked once per render frame.
+    pub fn summary(&self) -> TransferSummary {
+        let now = Instant::now();
+        let mut total_dl_bps: f64 = 0.0;
+        let mut total_ul_bps: f64 = 0.0;
+        let mut top_bps: f64 = 0.0;
+        let mut top_filename = String::new();
+        let mut top_pct: f64 = 0.0;
+        let (mut dl_count, mut ul_count) = (0usize, 0usize);
+
+        for entry in self.transfers.iter() {
+            let t = entry.value();
+            if !matches!(t.state, TransferState::Active | TransferState::Pending) {
+                continue;
+            }
+            match t.direction {
+                TransferDirection::Receive => dl_count += 1,
+                TransferDirection::Send => ul_count += 1,
+            }
+            // Compute instantaneous rate from the previous sample.
+            let prev = self.rate_samples.get(&t.id).map(|r| *r);
+            let bps = match prev {
+                Some((prev_bytes, prev_time)) => {
+                    let dt = now.duration_since(prev_time).as_secs_f64();
+                    if dt > 0.0 {
+                        let db = t.bytes_transferred.saturating_sub(prev_bytes) as f64;
+                        db / dt
+                    } else {
+                        0.0
+                    }
+                }
+                None => 0.0,  // First sample — no rate yet.
+            };
+            // Update the sample for next time.
+            self.rate_samples.insert(t.id.clone(), (t.bytes_transferred, now));
+            match t.direction {
+                TransferDirection::Receive => total_dl_bps += bps,
+                TransferDirection::Send => total_ul_bps += bps,
+            }
+            // Track the top transfer by bps (most active file).
+            if bps > top_bps {
+                top_bps = bps;
+                top_filename = t.filename.clone();
+                top_pct = t.progress_percent();
+            }
+        }
+
+        TransferSummary {
+            total_dl_bps,
+            total_ul_bps,
+            top_filename,
+            top_pct,
+            active_downloads: dl_count,
+            active_uploads: ul_count,
+        }
+    }
 }
+
 

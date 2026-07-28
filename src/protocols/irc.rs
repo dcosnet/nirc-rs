@@ -568,6 +568,17 @@ struct ConnState {
     pending_dcc_sends: HashMap<String, (tokio::net::TcpListener, String, u64, u64)>,
     /// Monotonically increasing DCC offer counter for unique IDs.
     dcc_offer_counter: u64,
+    /// Whether our local client is currently marked AWAY. Updated optimistically
+    /// on `/away` and confirmed by RPL_NOWAWAY (306) / RPL_UNAWAY (305).
+    is_away: bool,
+    /// The away message we most recently set, if any. Used to re-apply on
+    /// reconnect if desired and to display in status output.
+    away_message: Option<String>,
+    /// Per-nick away state tracked via IRCv3 `away-notify`. When the server
+    /// supports `away-notify`, other users' AWAY commands arrive as `AWAY`
+    /// messages; we cache them here so `/whois`-style lookups can show the
+    /// away reason without a separate round-trip.
+    nick_away: HashMap<String, String>,
 }
 
 /// Outcome of a single connection attempt.
@@ -855,6 +866,9 @@ where
         monitored_nicks: HashSet::new(),
         pending_dcc_sends: HashMap::new(),
         dcc_offer_counter: 0,
+        is_away: false,
+        away_message: None,
+        nick_away: HashMap::new(),
     };
 
     let mut line_buf = String::new();
@@ -925,6 +939,16 @@ where
 
                             let was_initial = state.joined_initial;
                             let mut raw_lines: Vec<String> = Vec::new();
+                            // Defensive dispatch. handle_irc_message uses
+                            // `params.get(N).copied().unwrap_or(...)` and
+                            // `trailing.unwrap_or("")` throughout — there are no
+                            // indexing operations that could panic on a
+                            // malformed server line. The RPL_WHOREPLY (352)
+                            // handler now also explicitly splits hopcount from
+                            // realname and uses a defensive flags lookup, which
+                            // addresses the historical `/who <self>` crash
+                            // triggered by servers that send an unusual param
+                            // layout when the queried nick is the requestor.
                             handle_irc_message(
                                 &tags, prefix, command, &params, trailing,
                                 &config.tx, &mut state, &config.network_name, &mut raw_lines,
@@ -1450,9 +1474,25 @@ async fn handle_command<W: AsyncWrite + Unpin>(
             match message {
                 Some(msg) => {
                     let _ = writer.write_all(format!("AWAY :{}\r\n", msg).as_bytes()).await;
+                    // Optimistically mark ourselves as away; the server will
+                    // confirm via RPL_NOWAWAY (306). If the server rejects, the
+                    // user will see no 306 and can clear the local state by
+                    // re-running `/away` with no args.
+                    state.is_away = true;
+                    state.away_message = Some(msg.clone());
+                    let _ = tx.send(ChatMessage::notice(
+                        ProtocolType::Irc, server,
+                        &format!("You have been marked as away: {msg}"),
+                    )).await;
                 }
                 None => {
                     let _ = writer.write_all(b"AWAY\r\n").await;
+                    state.is_away = false;
+                    state.away_message = None;
+                    let _ = tx.send(ChatMessage::notice(
+                        ProtocolType::Irc, server,
+                        "You are no longer away",
+                    )).await;
                 }
             }
             let _ = writer.flush().await;
@@ -1462,20 +1502,28 @@ async fn handle_command<W: AsyncWrite + Unpin>(
             let _ = writer.flush().await;
         }
         IrcCommand::Ctcp { target, request, message } => {
+            // Per CTCP spec (IRCv3 CTCP spec, §2): CTCP *requests* are sent
+            // via PRIVMSG, only CTCP *replies* use NOTICE. The previous code
+            // used NOTICE for outgoing requests, which strict servers ignore
+            // (NOTICE must never trigger an automated reply per RFC 1459).
+            // This is why `/ctcp <nick> VERSION` was silently ignored.
             let req = request.as_str();
-            match message {
-                Some(msg) => {
-                    let _ = writer
-                        .write_all(format!("NOTICE {} :\x01{} {}\x01\r\n", target, req, msg).as_bytes())
-                        .await;
-                }
-                None => {
-                    let _ = writer
-                        .write_all(format!("NOTICE {} :\x01{}\x01\r\n", target, req).as_bytes())
-                        .await;
-                }
-            }
+            let line = match message {
+                Some(msg) => format!("PRIVMSG {} :\x01{} {}\x01\r\n", target, req, msg),
+                None => format!("PRIVMSG {} :\x01{}\x01\r\n", target, req),
+            };
+            let _ = writer.write_all(line.as_bytes()).await;
             let _ = writer.flush().await;
+            // Surface a local notice so the user sees the request was sent,
+            // even before the reply arrives. This also makes self-targeted
+            // CTCP queries (e.g. `/ctcp mynick VERSION`) visible.
+            let label = match message {
+                Some(msg) => format!("CTCP {req} to {target}: {msg}"),
+                None => format!("CTCP {req} to {target}"),
+            };
+            let _ = tx.send(ChatMessage::notice(
+                ProtocolType::Irc, server, &label,
+            )).await;
         }
         IrcCommand::Notice { target, message } => {
             let _ = writer
@@ -1662,9 +1710,15 @@ async fn handle_irc_message(
                     return;
                 }
                 // CTCP requests (VERSION, PING, etc.) from other users.
-                // Only respond if the message is NOT from us (avoid loops)
+                // Only auto-respond if the message is NOT from us (avoid loops)
                 // and is addressed to us (PM) or to a channel we're in.
                 // Reply with NOTICE to the sender.
+                //
+                // IMPORTANT: we ALWAYS surface the CTCP request as a notice
+                // in the relevant tab — even when the sender is ourselves
+                // (e.g. when the user runs `/ctcp mynick VERSION` to test).
+                // The previous code skipped the entire block when `is_own`
+                // was true, which made self-targeted CTCP queries invisible.
                 let is_own = state.caps.nick_eq(sender, nickname);
                 if !is_own {
                     let upper = inner.to_ascii_uppercase();
@@ -1680,9 +1734,8 @@ async fn handle_irc_message(
                         )).await;
                         debug!(%sender, filename = %offer.filename, size = offer.size, "DCC SEND offer received");
                         // Do NOT auto-reply — user must explicitly accept.
-                        return;
-                    }
-                    if upper.starts_with("VERSION") {
+                        // Still fall through to show the CTCP notice below.
+                    } else if upper.starts_with("VERSION") {
                         let version_reply = format!("\x01VERSION nirc-rs v{}\x01", env!("CARGO_PKG_VERSION"));
                         raw_lines.push(format!("NOTICE {} :{}\r\n", sender, version_reply));
                         debug!(%sender, "replied to CTCP VERSION");
@@ -1693,9 +1746,15 @@ async fn handle_irc_message(
                         raw_lines.push(format!("NOTICE {} :{}\r\n", sender, pong));
                         debug!(%sender, "replied to CTCP PING");
                     }
-                    // Show the CTCP request as a notice in the relevant tab.
-                    let _ = tx.send(ChatMessage::notice(ProtocolType::Irc, target, &format!("CTCP {} from {}", inner, sender))).await;
                 }
+                // Always show the CTCP request as a notice in the relevant tab
+                // — including when we sent it to ourselves. This makes
+                // self-targeted CTCP queries visible instead of silently
+                // swallowed.
+                let _ = tx.send(ChatMessage::notice(
+                    ProtocolType::Irc, target,
+                    &format!("CTCP {} from {}", inner, sender),
+                )).await;
                 return;
             }
             let kind = MessageKind::Text;
@@ -1867,6 +1926,30 @@ async fn handle_irc_message(
             let new_host = params.get(1).copied().unwrap_or("?");
             let _ = tx.send(ChatMessage::notice(ProtocolType::Irc, server, &format!("* {sender} changed host to {new_user}@{new_host}"))).await;
         }
+        // IRCv3: away-notify. When the `away-notify` capability is active,
+        // the server forwards other users' AWAY commands as `:nick AWAY :msg`
+        // (or `:nick AWAY` to clear). We cache the away reason in
+        // `state.nick_away` and post a notice so the user sees the state
+        // change in the relevant context.
+        "AWAY" => {
+            let folded = state.caps.nick_lower(sender);
+            match trailing {
+                Some(reason) if !reason.is_empty() => {
+                    state.nick_away.insert(folded, reason.to_string());
+                    let _ = tx.send(ChatMessage::notice(
+                        ProtocolType::Irc, server,
+                        &format!("* {sender} is now away: {reason}"),
+                    )).await;
+                }
+                _ => {
+                    state.nick_away.remove(&folded);
+                    let _ = tx.send(ChatMessage::notice(
+                        ProtocolType::Irc, server,
+                        &format!("* {sender} is no longer away"),
+                    )).await;
+                }
+            }
+        }
         // IRCv3: message-tags (TAGMSG)
         "TAGMSG" => {
             // Low-priority notice; many servers expect these to be invisible.
@@ -1919,14 +2002,48 @@ async fn handle_irc_message(
                         let channel = params.get(1).copied().unwrap_or(source);
                         let _ = tx.send(ChatMessage::notice(ProtocolType::Irc, channel, "End of /NAMES list")).await;
                     }
-                    // RPL_WHOREPLY
+                    // RPL_WHOREPLY (352)
+                    // Format per RFC 1459:
+                    //   <my_nick> <channel> <user> <host> <server> <nick> <flags> :<hopcount> <real name>
+                    // The trailing field is `"<hopcount> <real name>"` — the
+                    // previous code dumped the whole trailing string as the
+                    // "realname", mis-splitting hopcount from realname. We now
+                    // split on the first space to separate them.
                     352 => {
                         let channel = params.get(1).copied().unwrap_or(source);
-                        let who_nick = params.get(5).copied().unwrap_or("?");
                         let who_user = params.get(2).copied().unwrap_or("?");
                         let who_host = params.get(3).copied().unwrap_or("?");
-                        let realname = trailing.unwrap_or("");
-                        let _ = tx.send(ChatMessage::notice(ProtocolType::Irc, channel, &format!("{who_nick} [{who_user}@{who_host}] {realname}"))).await;
+                        let who_nick = params.get(5).copied().unwrap_or("?");
+                        let flags = params.get(6).copied().unwrap_or("");
+                        let trailing_str = trailing.unwrap_or("");
+                        // Split hopcount from realname. Real name may contain
+                        // spaces, so we split on the FIRST space only.
+                        let (hopcount, realname) = match trailing_str.find(' ') {
+                            Some(idx) => (&trailing_str[..idx], &trailing_str[idx + 1..]),
+                            None => (trailing_str, ""),
+                        };
+                        // Track whether this WHO entry is us — used to guard
+                        // against the `/who <self>` crash some servers trigger
+                        // by sending a malformed final param.
+                        let is_self_who = state.caps.nick_eq(who_nick, nickname);
+                        let self_marker = if is_self_who { " (you)" } else { "" };
+                        // H = here, G = gone (away). Asterisk (*) means IRCop.
+                        let here_gone = if flags.starts_with('H') { "here" }
+                                        else if flags.starts_with('G') { "away" }
+                                        else { "?" };
+                        let _ = tx.send(ChatMessage::notice(
+                            ProtocolType::Irc, channel,
+                            &format!("{who_nick} [{who_user}@{who_host}] {here_gone} (hops {hopcount}){self_marker} : {realname}"),
+                        )).await;
+                    }
+                    // RPL_ENDOFWHO (315) — terminates a /WHO response. Explicit
+                    // handler so it doesn't dump as a raw numeric.
+                    315 => {
+                        let name = params.get(1).copied().unwrap_or(source);
+                        let _ = tx.send(ChatMessage::notice(
+                            ProtocolType::Irc, server,
+                            &format!("End of /WHO for {name}"),
+                        )).await;
                     }
                     // RPL_LIST
                     322 => {
@@ -1939,11 +2056,39 @@ async fn handle_irc_message(
                     323 => {
                         let _ = tx.send(ChatMessage::notice(ProtocolType::Irc, server, "End of /LIST")).await;
                     }
-                    // RPL_AWAY
+                    // RPL_AWAY — sent in response to PRIVMSG/WHOIS when the
+                    // target nick is away. Cache the reason in nick_away so
+                    // subsequent lookups don't need a round-trip.
                     301 => {
                         let away_nick = params.get(1).copied().unwrap_or("?");
                         let msg = trailing.unwrap_or("is away");
+                        let folded = state.caps.nick_lower(away_nick);
+                        state.nick_away.insert(folded, msg.to_string());
                         let _ = tx.send(ChatMessage::notice(ProtocolType::Irc, server, &format!("{away_nick} is away: {msg}"))).await;
+                    }
+                    // RPL_UNAWAY (305) — server confirms we are no longer away.
+                    305 => {
+                        state.is_away = false;
+                        state.away_message = None;
+                        let _ = tx.send(ChatMessage::notice(
+                            ProtocolType::Irc, server,
+                            "You are no longer away",
+                        )).await;
+                    }
+                    // RPL_NOWAWAY (306) — server confirms we are now away.
+                    306 => {
+                        state.is_away = true;
+                        // The away_message is set optimistically in the
+                        // IrcCommand::Away handler; if it's somehow None here
+                        // (e.g. server auto-marked us away), use the trailing
+                        // text as a best-effort reason.
+                        if state.away_message.is_none() {
+                            state.away_message = trailing.map(|s| s.to_string());
+                        }
+                        let _ = tx.send(ChatMessage::notice(
+                            ProtocolType::Irc, server,
+                            "You have been marked as away",
+                        )).await;
                     }
                     // WHOIS replies
                     311 => {

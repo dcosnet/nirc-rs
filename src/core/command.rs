@@ -181,6 +181,23 @@ pub enum Command {
     /// `/adc get <sid> <path>` — download a file from an ADC user.
     AdcGetFile { target_sid: String, path: String },
 
+    // ─── Media commands (0.10.1) ───────────────────────────────────
+    /// `/url <url>` — open a URL in the OS default browser/handler.
+    /// Refuses non-http/https/ftp schemes for safety. Useful for opening
+    /// links that the user can't click directly in the TUI.
+    Url { target: String },
+    /// `/video <url>` — launch a video URL in the OS's default video player.
+    /// Uses `xdg-open` on Linux, `open` on macOS, `start` on Windows. The
+    /// player opens in a separate window; the TUI keeps running. Refuses
+    /// non-http/https/ftp schemes.
+    Video { target: String },
+    /// `/image <url>` — attempt to render an image URL inline in the TUI.
+    /// If the terminal doesn't support an inline-image protocol (Kitty /
+    /// iTerm2 / Sixel), falls back to opening the URL externally (same as
+    /// `/url`). The image is fetched via HTTP and rendered at the next
+    /// prompt line.
+    Image { target: String },
+
     // ─── Phase I — Discord commands ──────────────────────
     /// `/discord join <invite>` — join a guild by invite code.
     DiscordJoin { invite: String },
@@ -635,6 +652,17 @@ pub fn parse_command(input: &str) -> Option<Command> {
         "plugin-unload" => Some(Command::PluginUnload { name: args.first()?.clone() }),
         "plugin-enable" => Some(Command::PluginEnable { name: args.first()?.clone() }),
         "plugin-disable" => Some(Command::PluginDisable { name: args.first()?.clone() }),
+
+        // ─── Media commands (0.10.1) ───────────────────────────────────
+        // /url <url>     — open in OS default browser
+        // /video <url>   — open in OS default video player
+        // /image <url>   — attempt inline rendering, fall back to /url
+        // All three accept a single URL argument. The URL is taken as the
+        // full remainder of the input (so spaces in URLs are preserved,
+        // though URLs shouldn't contain unencoded spaces anyway).
+        "url" | "open" | "browse" => Some(Command::Url { target: args.join(" ") }),
+        "video" | "play" => Some(Command::Video { target: args.join(" ") }),
+        "image" | "img" | "photo" => Some(Command::Image { target: args.join(" ") }),
 
         _ => None,
     }

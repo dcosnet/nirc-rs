@@ -12,7 +12,7 @@ _None at this time._
 
 ## High
 
-- [ ] **Test Matrix protocol against a live server** — The Matrix implementation is complete (megolm E2EE, SQLite crypto store, room sync, member events, access token persistence) but has never been tested against matrix.org or any homeserver. This is the highest-priority untested protocol.
+- [ ] **Test Matrix protocol against a live server** — The Matrix implementation is complete (megolm E2EE, SQLite crypto store, room sync, member events, access token persistence) but has never been tested against matrix.org or any homeserver. This is the highest-priority untested protocol. (Deferred to a dedicated follow-up session per user direction — Matrix is the most complex of the group.)
 
 - [ ] **Test Discord protocol against a live server** — The Discord implementation uses Gateway WebSocket and REST API but has not been tested. Need to verify connection, event handling, and message send/receive.
 
@@ -21,6 +21,18 @@ _None at this time._
   - [ ] Spacebar (Revolt fork)
   - [ ] Nerimity (custom platform)
   - [ ] BitChat (P2P, libp2p, mDNS discovery)
+
+- [ ] **Inline image rendering (real implementation)** — The `try_render_inline_image()` function in `src/tui/media.rs` is currently a stub returning `Unsupported`. The real implementation needs to:
+  - Fetch image bytes via reqwest (with a 4 MiB size cap)
+  - Detect format (PNG / JPEG / GIF / WEBP) from Content-Type
+  - Emit the appropriate escape sequence (Kitty graphics / iTerm2 / Sixel)
+  - Track placement so the TUI can refresh it on redraw
+  The graceful-fallback path (text placeholder + external open) is already wired up, so this is a pure feature add with no risk to existing functionality.
+
+- [ ] **URL open key binding / click handler** — URLs are now visually underlined in the chat view, but the user can only open them via `/url <url>` typed manually. A future enhancement would be:
+  - Middle-click on a URL to open it externally
+  - Or: a `/url 1` style command that opens the Nth URL in the visible buffer
+  - Or: a key binding (e.g. `Ctrl-U`) that lists visible URLs in a picker
 
 ---
 
@@ -33,6 +45,10 @@ _None at this time._
 - [ ] **ADC I4/U4 in BINF for incoming C-C** — When an incoming client-client (C-C) connection arrives in ADC, the BINF message needs to include the correct I4 (IPv4) and U4 (UDP4) fields. Currently may be incomplete for inbound connections.
 
 - [ ] **IRC SASL EXTERNAL with client certificates** — Implement SASL EXTERNAL mechanism using TLS client certificates stored in the identity vault. This requires reading a PEM certificate and key from the vault and presenting them during the TLS handshake.
+
+- [ ] **Configurable throttle limits** — The input throttle (per-send cap, window size, window duration) is currently hardcoded in `src/core/throttle.rs`. Expose these as config options in `config.toml` under a `[throttle]` section so users can tune them per-environment (e.g. higher limits for power users, lower for noisy channels).
+
+- [ ] **Reconnect away-state restoration** — When the IRC connection drops and reconnects, the local `is_away` / `away_message` state in `ConnState` is lost. The reconnect logic should re-send `AWAY :<msg>` if we were previously away, so the user's away status survives network blips.
 
 ---
 
@@ -54,6 +70,19 @@ _None at this time._
 
 ## Completed
 
+- [x] **0.10.1: CTCP spec compliance** — Outgoing CTCP requests now use PRIVMSG (not NOTICE) per the IRCv3 CTCP spec.
+- [x] **0.10.1: Self-targeted CTCP visible** — `/ctcp mynick VERSION` now displays the request in the relevant tab instead of being silently swallowed.
+- [x] **0.10.1: /away tracking** — `is_away` / `away_message` tracked in ConnState; RPL_NOWAWAY (306) / RPL_UNAWAY (305) explicitly handled.
+- [x] **0.10.1: IRCv3 away-notify handler** — Incoming AWAY messages from other users now have a dedicated handler instead of falling into "Unhandled command".
+- [x] **0.10.1: /who hardening** — RPL_WHOREPLY (352) correctly splits hopcount/realname, shows H/G flag, marks self-entries; RPL_ENDOFWHO (315) explicit handler.
+- [x] **0.10.1: /me local echo** — Actions echoed locally so the user sees them even on servers that don't echo own PRIVMSGs.
+- [x] **0.10.1: /notice local echo** — Same local-echo treatment for sent notices.
+- [x] **0.10.1: Input rate throttle + line guard** — Per-send cap (4 lines) + sliding-window rate limit (8 lines / 3s) prevents accidental spam.
+- [x] **0.10.1: Channel rotation revert** — Ctrl-N/Ctrl-P now walk tabs in static insertion order instead of activity-priority tiers.
+- [x] **0.10.1: URL detection in chat view** — URLs underlined and rendered in cyan; trailing punctuation stripped.
+- [x] **0.10.1: Inline photo + external video framework** — `/url`, `/video`, `/image` commands wired; graceful fallback for unsupported terminals.
+- [x] **0.10.1: Top-right bandwidth monitor** — Static "nirc" label replaced with live `↓rate ↑rate filename %` when transfers are active.
+- [x] **0.10.1: Line wrapping** — Extremely long lines wrap to the next display line instead of being truncated.
 - [x] **IRC CTCP VERSION auto-response** — Automatically replies to CTCP VERSION requests with the nirc-rs version string.
 - [x] **UTF-8 safe backspace** — Backspace correctly handles multi-byte UTF-8 characters (e.g., emoji, accented characters) without corrupting the input buffer.
 - [x] **Debug log pollution fix** — Reduced default log level to `warn`; diagnostic output now only appears at `info`/`debug`/`trace` levels.

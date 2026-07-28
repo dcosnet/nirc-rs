@@ -322,8 +322,20 @@ impl Widget for ChatView {
             return;
         }
 
-        // Expand each message into one or more display lines (split on '\n').
-        // Walk newest-to-oldest, accumulating at most `vc` lines.
+        // Expand each message into one or more display lines.
+        //
+        // Two levels of splitting:
+        //   1. Split body on '\n' → logical lines (explicit newlines from
+        //      the sender, e.g. multi-line paste or IRC messages with
+        //      embedded newlines).
+        //   2. Wrap each logical line to fit the available width → display
+        //      lines. This is the fix for "extremely long lines from IRC
+        //      don't wrap and text is lost if resolution is small" — the
+        //      previous code only did step 1 and then truncated each
+        //      logical line at the right margin, dropping any text past
+        //      the visible width.
+        //
+        // Walk newest-to-oldest, accumulating at most `vc` display lines.
         // Then render top-to-bottom (oldest visible at top, newest at bottom).
         struct DispLine<'a> {
             msg: &'a ChatMessage,
@@ -333,22 +345,55 @@ impl Widget for ChatView {
 
         let scroll = self.scroll_offset.min(mc.saturating_sub(1));
         let newest_idx = mc.saturating_sub(1).saturating_sub(scroll);
+
+        // Wrap width: each display line starts at `area.x + indent` (where
+        // indent = timestamp width = 11 chars for "[HH:MM:SS] "). The
+        // primary line ALSO has a sender prefix that takes additional
+        // space, but for the purposes of wrap-width calculation we use
+        // the indent-only width — this means the primary line's first
+        // wrapped chunk may still get slightly truncated by render_body
+        // if the sender prefix is long, but the wrap will continue onto
+        // the next line(s) so the full text is visible. This is a major
+        // improvement over the old "everything past the right edge is lost".
+        let ts_indent = Self::format_timestamp(&chrono::Utc::now()).len() as u16;
+        let wrap_width = (area.width as usize).saturating_sub(ts_indent as usize).max(1);
+
         for i in (0..=newest_idx).rev() {
             if display_lines.len() >= vc {
                 break;
             }
             let msg = &self.messages[i];
+            // Step 1: split on explicit newlines.
             let body_lines: Vec<&str> = msg.body.split('\n').collect();
-            // Push continuation lines first (in reverse) so the primary line
-            // (j == 0) ends up at the bottom of this message's block.
-            for (j, line) in body_lines.iter().enumerate().rev() {
+            // Step 2: wrap each logical line to fit `wrap_width` columns.
+            // Collect into a flat list of (is_primary, text) pairs.
+            // The very first sub-line of the first logical line is the
+            // primary display line (gets the timestamp + sender prefix).
+            // Everything else is a continuation (indented to the timestamp).
+            let mut sub_lines: Vec<(bool, String)> = Vec::new();
+            for (j, line) in body_lines.iter().enumerate() {
+                let wrapped = wrap_text(line, wrap_width);
+                if wrapped.is_empty() {
+                    // Empty line — preserve as a blank display line.
+                    sub_lines.push((j == 0 && sub_lines.is_empty(), String::new()));
+                } else {
+                    for (k, sub) in wrapped.into_iter().enumerate() {
+                        let is_primary = j == 0 && k == 0 && sub_lines.is_empty();
+                        sub_lines.push((is_primary, sub));
+                    }
+                }
+            }
+            // Push sub-lines in reverse so the primary line ends up at the
+            // bottom of this message's block (matches the existing layout:
+            // newest message at the bottom of the visible area).
+            for (is_primary, text) in sub_lines.into_iter().rev() {
                 if display_lines.len() >= vc {
                     break;
                 }
-                if j == 0 {
+                if is_primary {
                     display_lines.push(DispLine { msg, cont: None });
                 } else {
-                    display_lines.push(DispLine { msg, cont: Some(line.to_string()) });
+                    display_lines.push(DispLine { msg, cont: Some(text) });
                 }
             }
         }
@@ -379,11 +424,140 @@ impl Widget for ChatView {
     }
 }
 
+/// Word-wrap a single line of text to fit within `max_cols` display columns.
+///
+/// Breaks on whitespace when possible (word-wrap); falls back to hard
+/// character breaks for words longer than `max_cols` (e.g. long URLs).
+/// Returns a list of wrapped sub-lines, none longer than `max_cols`
+/// characters. Empty input returns a single empty string (so the caller
+/// still allocates a display line for blank lines).
+///
+/// This is the fix for the "extremely long lines from IRC don't wrap and
+/// text is lost if resolution is small" bug — the previous renderer
+/// truncated each body line at the right margin, dropping everything past
+/// the visible width. With wrapping, long lines continue onto subsequent
+/// display lines so the full text is always readable, even on an 80-col
+/// terminal receiving a 500-char IRC message.
+fn wrap_text(text: &str, max_cols: usize) -> Vec<String> {
+    if max_cols == 0 {
+        return vec![text.to_string()];
+    }
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+    let mut result: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in text.split(' ') {
+        if current.is_empty() {
+            // First word on this wrapped line.
+            if word.chars().count() <= max_cols {
+                current.push_str(word);
+            } else {
+                // Word itself is longer than max_cols — hard-break it.
+                let mut remaining: String = word.to_string();
+                while remaining.chars().count() > max_cols {
+                    let take: String = remaining.chars().take(max_cols).collect();
+                    result.push(take);
+                    remaining = remaining.chars().skip(max_cols).collect();
+                }
+                if !remaining.is_empty() {
+                    current.push_str(&remaining);
+                }
+            }
+        } else {
+            let candidate_len = current.chars().count() + 1 + word.chars().count();
+            if candidate_len <= max_cols {
+                current.push(' ');
+                current.push_str(word);
+            } else {
+                // Doesn't fit — flush current, start new line with word.
+                result.push(std::mem::take(&mut current));
+                if word.chars().count() <= max_cols {
+                    current.push_str(word);
+                } else {
+                    // Long word — hard-break.
+                    let mut remaining: String = word.to_string();
+                    while remaining.chars().count() > max_cols {
+                        let take: String = remaining.chars().take(max_cols).collect();
+                        result.push(take);
+                        remaining = remaining.chars().skip(max_cols).collect();
+                    }
+                    if !remaining.is_empty() {
+                        current.push_str(&remaining);
+                    }
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        result.push(current);
+    }
+    if result.is_empty() {
+        result.push(String::new());
+    }
+    result
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::wrap_text;
+
+    #[test]
+    fn short_text_fits_one_line() {
+        let lines = wrap_text("hello world", 80);
+        assert_eq!(lines, vec!["hello world"]);
+    }
+
+    #[test]
+    fn wraps_at_word_boundary() {
+        let lines = wrap_text("one two three four", 10);
+        // "one two" (7) + " three" would be 13 > 10, so wrap after "two"
+        assert_eq!(lines, vec!["one two", "three four"]);
+    }
+
+    #[test]
+    fn hard_breaks_long_words() {
+        // A 20-char "word" with no spaces, max_cols=10 → two 10-char lines + remainder.
+        let long = "abcdefghijklmnopqrstuvwxyz";
+        let lines = wrap_text(long, 10);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].chars().count(), 10);
+        assert_eq!(lines[1].chars().count(), 10);
+        assert_eq!(lines[2], "uvwxyz");
+    }
+
+    #[test]
+    fn empty_input_returns_one_empty_line() {
+        let lines = wrap_text("", 80);
+        assert_eq!(lines, vec![""]);
+    }
+
+    #[test]
+    fn long_url_is_hard_broken() {
+        let url = "https://example.com/very/long/path/that/exceeds/width";
+        let lines = wrap_text(url, 20);
+        // Every line should be <= 20 chars.
+        for line in &lines {
+            assert!(line.chars().count() <= 20, "line '{}' is {} chars (> 20)", line, line.chars().count());
+        }
+        // Concatenated, they should reconstruct the original.
+        assert_eq!(lines.join(""), url);
+    }
+}
+
 // ─── Helper: render body text with A4 HTML-like markup, truncating to fit ───
 
 /// Render a message body that may contain `<B>`, `<I>`, `<U>`, `<R>`, and
 /// `<FONT COLOR="...">` markup tags. Each segment is rendered with the
 /// appropriate `Style` derived from the parent `style` plus the tag's modifier.
+///
+/// URLs (http://, https://, ftp://, www.) are automatically underlined and
+/// rendered in the accent color so they're visually distinct. This is the
+/// foundation for the inline-photo and external-video features — when a
+/// URL points to an image, a future version of this renderer will replace
+/// the URL text with the inline image (if the terminal supports it); when
+/// it points to a video, a placeholder like `[video: URL]` is shown and
+/// the user can launch it externally via `/video <url>` or a key binding.
 ///
 /// Tags are parsed left-to-right; unknown tags are stripped (their content is
 /// rendered with the inherited style). Malformed tags (e.g. missing `>`) are
@@ -401,13 +575,70 @@ fn render_body(buf: &mut Buffer, x: u16, y: u16, max_x: u16, body: &str, style: 
         if remaining_cols == 0 {
             break;
         }
-        let chars: Vec<char> = text.chars().collect();
-        let take = chars.len().min(remaining_cols);
-        if take > 0 {
-            let truncated: String = chars.iter().take(take).collect();
-            buf.set_string(cur_x, y, &truncated, seg_style);
-            cur_x += take as u16;
-            remaining_cols -= take;
+        // Within this segment, scan for URLs and underline them. The
+        // non-URL portions use seg_style as-is; URL portions get an
+        // underline + a distinctive color (Cyan, the traditional naim
+        // link color).
+        let url_spans = crate::tui::media::detect_urls(&text);
+        if url_spans.is_empty() {
+            // Fast path: no URLs, render the whole segment at once.
+            let chars: Vec<char> = text.chars().collect();
+            let take = chars.len().min(remaining_cols);
+            if take > 0 {
+                let truncated: String = chars.iter().take(take).collect();
+                buf.set_string(cur_x, y, &truncated, seg_style);
+                cur_x += take as u16;
+                remaining_cols -= take;
+            }
+            continue;
+        }
+        // Slow path: walk the segment, splitting on URL boundaries.
+        let url_style = seg_style
+            .add_modifier(Modifier::UNDERLINED)
+            .fg(ratatui::style::Color::Cyan);
+        let mut last_end = 0;
+        for span in &url_spans {
+            // Render the non-URL text before this span.
+            if span.byte_start > last_end {
+                let before = &text[last_end..span.byte_start];
+                let chars: Vec<char> = before.chars().collect();
+                let take = chars.len().min(remaining_cols);
+                if take > 0 {
+                    let truncated: String = chars.iter().take(take).collect();
+                    buf.set_string(cur_x, y, &truncated, seg_style);
+                    cur_x += take as u16;
+                    remaining_cols -= take;
+                }
+                if remaining_cols == 0 {
+                    break;
+                }
+            }
+            // Render the URL itself with the URL style.
+            let url_text = &text[span.byte_start..span.byte_end];
+            let chars: Vec<char> = url_text.chars().collect();
+            let take = chars.len().min(remaining_cols);
+            if take > 0 {
+                let truncated: String = chars.iter().take(take).collect();
+                buf.set_string(cur_x, y, &truncated, url_style);
+                cur_x += take as u16;
+                remaining_cols -= take;
+            }
+            if remaining_cols == 0 {
+                break;
+            }
+            last_end = span.byte_end;
+        }
+        // Render any trailing non-URL text after the last URL.
+        if remaining_cols > 0 && last_end < text.len() {
+            let after = &text[last_end..];
+            let chars: Vec<char> = after.chars().collect();
+            let take = chars.len().min(remaining_cols);
+            if take > 0 {
+                let truncated: String = chars.iter().take(take).collect();
+                buf.set_string(cur_x, y, &truncated, seg_style);
+                cur_x += take as u16;
+                remaining_cols -= take;
+            }
         }
     }
 }

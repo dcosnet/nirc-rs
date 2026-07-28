@@ -465,6 +465,12 @@ fn fmt_uptime(since: Option<std::time::Instant>) -> String {
 ///
 /// When disconnected, the connection field becomes `\u{25CB} Offline`.
 ///
+/// **Top-right corner (0.10.1):** when transfers are active, the static
+/// `nirc` label in the top-right is replaced with a live bandwidth monitor
+/// showing aggregate download/upload rates and the most-active file's
+/// progress. When no transfers are active, the `nirc` label is shown as
+/// before. This is wired from `TransferManager::summary()` in main.rs.
+///
 /// This mirrors the classic naim top status line:
 /// `11:59AM LtKassah (away) [Query: RPI Dan] * (AIM 13m) [Lag 0.37s] [Idle 15m] naim`
 /// — but drops the lag/idle brackets (we don't track them yet) and uses
@@ -479,6 +485,7 @@ pub fn render_top_status_bar_naim(
     connected: &[crate::core::protocol::ProtocolType],
     online_since: Option<std::time::Instant>,
     active_transfer_count: usize,
+    xfer_summary: Option<&crate::transfer::TransferSummary>,
 ) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -574,13 +581,68 @@ pub fn render_top_status_bar_naim(
         }
     }
 
-    // ── Right-aligned client name: nirc ────────────────────────────
-    let client = "nirc";
-    let client_w = client.chars().count() as u16;
+    // ── Right-aligned bandwidth monitor / client name ─────────────
+    //
+    // When transfers are active, replace the static "nirc" label with a
+    // live bandwidth + most-active-file display. The format is:
+    //   ↓1.2MiB/s ↑0.5MiB/s file.zip 45%
+    // Truncated to fit the available right-edge space. When no transfers
+    // are active, fall back to "nirc" (the original behaviour).
+    let client_fallback = "nirc";
+    let client_w = client_fallback.chars().count() as u16;
+
+    if let Some(summary) = xfer_summary {
+        if !summary.is_empty() {
+            // Build the bandwidth line. Truncate the filename to keep total
+            // width under ~40 chars so it fits even on narrower terminals.
+            let fname_max = 14;
+            let fname_display = if summary.top_filename.chars().count() > fname_max {
+                let mut s: String = summary.top_filename.chars().take(fname_max - 1).collect();
+                s.push('\u{2026}');
+                s
+            } else if summary.top_filename.is_empty() {
+                "(no file)".to_string()
+            } else {
+                summary.top_filename.clone()
+            };
+            let dl_rate = summary.fmt_dl_rate();
+            let ul_rate = summary.fmt_ul_rate();
+            let bw_label = if summary.top_filename.is_empty()
+                || (summary.total_dl_bps == 0.0 && summary.total_ul_bps == 0.0)
+            {
+                // First render after a transfer starts but before any bytes
+                // flow — show just the counts + rates without the file line.
+                format!("\u{2193}{} \u{2191}{}", dl_rate, ul_rate)
+            } else {
+                format!(
+                    "\u{2193}{} \u{2191}{} {} {:.0}%",
+                    dl_rate, ul_rate, fname_display, summary.top_pct,
+                )
+            };
+            let bw_w = bw_label.chars().count() as u16;
+            // Use a distinct color for the bandwidth line so it stands out
+            // from the regular status text. buddy_waiting_fg is the
+            // "highlighted/active" color in the naim palette.
+            let bw_style = NaimStyle::bold_pair(palette.buddy_waiting_fg, palette.statusbar_bg);
+            if area.width >= bw_w {
+                let bx = area.x + area.width - bw_w;
+                buf.set_string(bx, area.y, &bw_label, bw_style);
+            } else {
+                // Not enough room for the full line — truncate to fit.
+                let take = (area.width as usize).min(bw_label.chars().count());
+                let truncated: String = bw_label.chars().take(take).collect();
+                let bx = area.x + area.width - take as u16;
+                buf.set_string(bx, area.y, &truncated, bw_style);
+            }
+            return;
+        }
+    }
+
+    // Fallback: no transfers active, show the static "nirc" label.
     let client_style = NaimStyle::pair(palette.buddy_idle_fg, palette.statusbar_bg);
     if area.width >= client_w {
         let cx = area.x + area.width - client_w;
-        buf.set_string(cx, area.y, client, client_style);
+        buf.set_string(cx, area.y, client_fallback, client_style);
     }
 }
 
@@ -711,8 +773,8 @@ pub fn render_status_bar(
 
 /// Render the TOP status bar using the `Theme` struct.
 /// Delegates to the naim palette rendering after converting.
-/// Carries the same extra context (online_since, transfer count) as the
-/// naim-palette version.
+/// Carries the same extra context (online_since, transfer count, transfer
+/// summary) as the naim-palette version.
 pub fn render_top_status_bar(
     area: Rect,
     buf: &mut Buffer,
@@ -721,7 +783,8 @@ pub fn render_top_status_bar(
     connected: &[crate::core::protocol::ProtocolType],
     online_since: Option<std::time::Instant>,
     active_transfer_count: usize,
+    xfer_summary: Option<&crate::transfer::TransferSummary>,
 ) {
     let palette = NaimPalette::from_theme(theme);
-    render_top_status_bar_naim(area, buf, app, &palette, connected, online_since, active_transfer_count);
+    render_top_status_bar_naim(area, buf, app, &palette, connected, online_since, active_transfer_count, xfer_summary);
 }

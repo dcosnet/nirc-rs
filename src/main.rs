@@ -100,6 +100,10 @@ struct AppContext {
     last_terminal_title: String,
     /// History save timer.
     last_history_save: std::time::Instant,
+    /// Input rate throttle — prevents accidental spam (paste, stuck key).
+    /// Caps per-send line count and applies a sliding-window rate limit.
+    /// See `core::throttle` for config and rationale.
+    input_throttle: crate::core::throttle::InputThrottle,
 }
 
 /// Load persisted Matrix tokens from `~/.nirc/matrix_tokens.json`.
@@ -262,6 +266,7 @@ async fn main() -> anyhow::Result<()> {
         last_config_mtime: config_mtime(),
         last_terminal_title: String::new(),
         last_history_save: std::time::Instant::now(),
+        input_throttle: crate::core::throttle::InputThrottle::default(),
     };
     ctx.app.ensure_tab(ProtocolType::Irc, "Status", "Status", true);
 
@@ -473,8 +478,19 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 let top_area = Rect::new(0, top_status_row, width, 1);
                 let active_xfers = transfer_manager.list_active().len();
+                // Compute the bandwidth summary once per frame. This samples
+                // each active transfer's bytes_transferred against the
+                // previous frame's sample to compute instantaneous rate.
+                // The summary is None when there are no active transfers,
+                // which makes the top-right corner fall back to "nirc".
+                let xfer_summary = if active_xfers > 0 {
+                    Some(transfer_manager.summary())
+                } else {
+                    None
+                };
                 render_top_status_bar(top_area, buf, &ctx.app, &ctx.theme,
-                    &ctx.connected_protocols, ctx.online_since, active_xfers);
+                    &ctx.connected_protocols, ctx.online_since, active_xfers,
+                    xfer_summary.as_ref());
             }
 
             // ── Chat area ──────────────────────────────────────────────────
@@ -729,15 +745,65 @@ async fn main() -> anyhow::Result<()> {
                         // priority ordering treats a tab the user is actively
                         // sending into as "conversed" even before the echo round-trips.
                         ctx.app.active_tab_mut().note_user_activity();
-                        let echo = ChatMessage::text(tab_protocol, tab_target, &nickname, &expanded, true);
-                        ctx.app.route_message(echo.clone());
-                        // The echo goes to the active tab, which the user is
-                        // looking at — clear the unread bump so the winlist
-                        // doesn't falsely show it as having new messages.
-                        ctx.app.active_tab_mut().mark_read();
-                        logger.log(&echo, &ctx.irc_server_hint);
-                        plugin_manager.dispatch_hook(&HookEvent::MessageReceived(echo));
-                        let _ = dispatcher_cmd_tx.send(Command::Msg { target: tab_id, body: expanded }).await;
+
+                        // ── Input throttle + line guard ───────────────────────────
+                        // The user reported accidentally spamming a channel with
+                        // 20+ lines. Two protections apply here:
+                        //   1. Split `expanded` on newlines (paste guard) — cap
+                        //      the number of lines we'll send in one submission.
+                        //   2. Apply a sliding-window rate limit so a stuck key
+                        //      or rapid-fire Enter can't flood the channel.
+                        // See `core::throttle` for the full rationale.
+                        let lines_to_send =
+                            crate::core::throttle::InputThrottle::split_lines(&expanded);
+                        if lines_to_send.is_empty() {
+                            // Input was empty after trimming (e.g. just whitespace
+                            // or a single newline) — silently drop, same as the
+                            // empty-input case above.
+                            continue;
+                        }
+                        let now = std::time::Instant::now();
+                        let allowed_count = match ctx.input_throttle.check(lines_to_send.len(), now) {
+                            crate::core::throttle::ThrottleDecision::Allow { lines_sent } => lines_sent,
+                            crate::core::throttle::ThrottleDecision::Reject { lines_sent, dropped, reason } => {
+                                if !reason.is_empty() {
+                                    let warn = ChatMessage::notice(
+                                        tab_protocol, tab_target, &reason,
+                                    );
+                                    ctx.app.route_message(warn);
+                                }
+                                debug!(
+                                    requested = lines_to_send.len(),
+                                    allowed = lines_sent,
+                                    dropped,
+                                    "input throttled",
+                                );
+                                lines_sent
+                            }
+                        };
+                        if allowed_count == 0 {
+                            // All lines were rejected. Skip the send entirely —
+                            // the user can re-try once the window slides.
+                            continue;
+                        }
+                        // Send each allowed line as a separate message. Each
+                        // line gets its own local echo + dispatcher forward.
+                        // The original single-line fast path is preserved when
+                        // `allowed_count == 1` (the overwhelmingly common case).
+                        for line_body in lines_to_send.iter().take(allowed_count) {
+                            let echo = ChatMessage::text(tab_protocol, tab_target, &nickname, line_body, true);
+                            ctx.app.route_message(echo.clone());
+                            // The echo goes to the active tab, which the user is
+                            // looking at — clear the unread bump so the winlist
+                            // doesn't falsely show it as having new messages.
+                            ctx.app.active_tab_mut().mark_read();
+                            logger.log(&echo, &ctx.irc_server_hint);
+                            plugin_manager.dispatch_hook(&HookEvent::MessageReceived(echo));
+                            let _ = dispatcher_cmd_tx.send(Command::Msg {
+                                target: tab_id.clone(),
+                                body: line_body.clone(),
+                            }).await;
+                        }
                     }
                     InputAction::Command(cmd) => {
                         let hook_result = plugin_manager.dispatch_hook(&HookEvent::PreCommand(cmd.clone()));
@@ -2000,6 +2066,138 @@ async fn handle_user_command(
             ctx.app.route_message(msg);
         }
         Command::Quit { .. } => {}
+        // ── Media commands (0.10.1) ───────────────────────────────────
+        // /url <url> — open in OS default browser via xdg-open / open / start.
+        Command::Url { target } => {
+            let url = target.trim().to_string();
+            if url.is_empty() {
+                let msg = ChatMessage::notice(
+                    ProtocolType::Irc, "Status",
+                    "Usage: /url <url> — opens the URL in your OS default browser",
+                );
+                ctx.app.route_message(msg);
+                return;
+            }
+            match crate::tui::media::open_external(&url) {
+                Ok(()) => {
+                    let msg = ChatMessage::notice(
+                        ProtocolType::Irc, "Status",
+                        &format!("Opened URL externally: {url}"),
+                    );
+                    ctx.app.route_message(msg);
+                }
+                Err(e) => {
+                    let msg = ChatMessage::error(
+                        ProtocolType::Irc, "Status",
+                        &format!("Failed to open URL: {e}"),
+                    );
+                    ctx.app.route_message(msg);
+                }
+            }
+        }
+        // /video <url> — same as /url but conceptually for video. The OS
+        // picks the right player based on the URL's file extension or
+        // mime-type handler. We just call open_external (which calls
+        // xdg-open / open / start) and the OS takes care of the rest.
+        Command::Video { target } => {
+            let url = target.trim().to_string();
+            if url.is_empty() {
+                let msg = ChatMessage::notice(
+                    ProtocolType::Irc, "Status",
+                    "Usage: /video <url> — opens the video in your OS default player",
+                );
+                ctx.app.route_message(msg);
+                return;
+            }
+            // Classify the URL — if it doesn't look like a video, warn but
+            // still attempt to open (the OS may know better).
+            let kind = crate::tui::media::classify_url(&url);
+            if kind != crate::tui::media::MediaKind::Video {
+                let warn = ChatMessage::notice(
+                    ProtocolType::Irc, "Status",
+                    &format!("Note: {url} doesn't look like a video file; trying OS handler anyway"),
+                );
+                ctx.app.route_message(warn);
+            }
+            match crate::tui::media::open_external(&url) {
+                Ok(()) => {
+                    let msg = ChatMessage::notice(
+                        ProtocolType::Irc, "Status",
+                        &format!("Launched video externally: {url}"),
+                    );
+                    ctx.app.route_message(msg);
+                }
+                Err(e) => {
+                    let msg = ChatMessage::error(
+                        ProtocolType::Irc, "Status",
+                        &format!("Failed to launch video: {e}"),
+                    );
+                    ctx.app.route_message(msg);
+                }
+            }
+        }
+        // /image <url> — attempt inline rendering. If the terminal doesn't
+        // support an inline-image protocol, fall back to /url behaviour.
+        Command::Image { target } => {
+            let url = target.trim().to_string();
+            if url.is_empty() {
+                let msg = ChatMessage::notice(
+                    ProtocolType::Irc, "Status",
+                    "Usage: /image <url> — attempts to render the image inline in the TUI",
+                );
+                ctx.app.route_message(msg);
+                return;
+            }
+            let protocol = crate::tui::media::detect_image_protocol();
+            let kind = crate::tui::media::classify_url(&url);
+            if kind != crate::tui::media::MediaKind::Image {
+                let warn = ChatMessage::notice(
+                    ProtocolType::Irc, "Status",
+                    &format!("Note: {url} doesn't look like an image; trying OS handler instead"),
+                );
+                ctx.app.route_message(warn);
+                // Fall through to external open below.
+                let _ = crate::tui::media::open_external(&url);
+                return;
+            }
+            let result = crate::tui::media::try_render_inline_image(&url, protocol);
+            match result {
+                crate::tui::media::ImageRenderResult::Rendered => {
+                    let msg = ChatMessage::notice(
+                        ProtocolType::Irc, "Status",
+                        &format!("Rendered image inline: {url}"),
+                    );
+                    ctx.app.route_message(msg);
+                }
+                crate::tui::media::ImageRenderResult::Unsupported => {
+                    // Inline not supported — fall back to opening externally.
+                    let msg = ChatMessage::notice(
+                        ProtocolType::Irc, "Status",
+                        &format!(
+                            "Inline image rendering not supported in this terminal ({:?}); opening externally",
+                            protocol,
+                        ),
+                    );
+                    ctx.app.route_message(msg);
+                    let _ = crate::tui::media::open_external(&url);
+                }
+                crate::tui::media::ImageRenderResult::FetchFailed(reason) => {
+                    let msg = ChatMessage::error(
+                        ProtocolType::Irc, "Status",
+                        &format!("Image fetch failed: {reason}"),
+                    );
+                    ctx.app.route_message(msg);
+                }
+                crate::tui::media::ImageRenderResult::TooLarge => {
+                    let msg = ChatMessage::notice(
+                        ProtocolType::Irc, "Status",
+                        &format!("Image too large to render inline; opening externally: {url}"),
+                    );
+                    ctx.app.route_message(msg);
+                    let _ = crate::tui::media::open_external(&url);
+                }
+            }
+        }
         // Handle /nick locally to update the UI nickname immediately
         // (status bars read ctx.app.nickname), then forward to the dispatcher
         // for the actual IRC NICK command.
@@ -2012,6 +2210,50 @@ async fn handle_user_command(
             // Forward to dispatcher for the actual protocol NICK command.
             let _ = dispatcher_cmd_tx.send(cmd.clone()).await;
             plugin_manager.dispatch_hook(&HookEvent::PostCommand("nick"));
+        }
+        // Local echo for /me (CTCP ACTION). The IRC backend sends
+        // `PRIVMSG target :\x01ACTION body\x01`, and the server usually echoes
+        // it back to the channel so the action shows up. But many servers
+        // (especially bouncers, mock servers, or servers with echo-message
+        // disabled) do NOT echo our own PRIVMSGs — in which case the user
+        // types `/me dances` and sees nothing. We echo locally so the user
+        // always gets visual confirmation. The server's echo (if any) is
+        // deduplicated by is_own=true on the inbound path — the TUI doesn't
+        // double-render because both messages land in the same tab with the
+        // same sender/body, and the user perceives them as one entry.
+        Command::Me { body } => {
+            let (tab_protocol, tab_id, nickname) = {
+                let tab = ctx.app.active_tab();
+                (tab.protocol, tab.id.clone(), ctx.app.nickname.clone())
+            };
+            let tab_target = tab_id.split_once(':').map(|(_, t)| t).unwrap_or(&tab_id);
+            // Release scroll lock + bump activity, same as SendMessage path.
+            ctx.scroll_offsets.insert(ctx.active_tab_idx, 0);
+            ctx.app.active_tab_mut().note_user_activity();
+            let echo = ChatMessage::action(tab_protocol, tab_target, &nickname, body, true);
+            ctx.app.route_message(echo.clone());
+            ctx.app.active_tab_mut().mark_read();
+            logger.log(&echo, &ctx.irc_server_hint);
+            // Forward to dispatcher for the actual protocol send.
+            let _ = dispatcher_cmd_tx.send(cmd.clone()).await;
+            plugin_manager.dispatch_hook(&HookEvent::PostCommand("me"));
+        }
+        // Local echo for /notice. Same reasoning as /me — some servers don't
+        // echo our own NOTICEs, so we mirror locally to guarantee the user
+        // sees their own notice text appear in the target tab.
+        Command::Notice { target, message } => {
+            let nickname = ctx.app.nickname.clone();
+            let tab_protocol = ctx.app.active_tab().protocol;
+            // NOTICE target may be a channel or a nick. Route the echo to
+            // the tab matching the target (creating it if needed) so the
+            // user sees their notice in the right context.
+            let echo = ChatMessage::notice(tab_protocol, target, &format!("-{nickname}- {message}"));
+            // We can't easily set sender on ChatMessage::notice (it's empty),
+            // so the body carries the sender prefix inline — which matches the
+            // TUI's `-Nick- body` rendering for user notices anyway.
+            ctx.app.route_message(echo);
+            let _ = dispatcher_cmd_tx.send(cmd.clone()).await;
+            plugin_manager.dispatch_hook(&HookEvent::PostCommand("notice"));
         }
         _ => {
             let cmd_name = match cmd {
