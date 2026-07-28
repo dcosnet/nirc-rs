@@ -72,18 +72,28 @@ address = "https://discord.com/api"
 bot_token = "BOT_TOKEN_HERE"
 ```
 
-## Connect to BitChat (P2P)
+## BitChat (P2P) — Removed in 0.10.2
+
+BitChat support was withdrawn in 0.10.2 pending clarity on Jack Dorsey's
+BitChat project and the India courts situation. See
+[NOTICES.md](NOTICES.md) for the full rationale. Existing config entries
+with `protocol = "bitchat"` are silently ignored at load time — you can
+leave them in place or remove them to clean up:
 
 ```toml
-[[servers]]
-name = "p2p"
-protocol = "bitchat"
-address = "/ip4/0.0.0.0/tcp/9394"
-[servers.extra]
-nickname = "handle"
-# Optional: bootstrap to a known peer
+# REMOVE THIS — no longer used:
+# [[servers]]
+# name = "p2p"
+# protocol = "bitchat"
+# address = "/ip4/0.0.0.0/tcp/9394"
+# [servers.extra]
+# nickname = "handle"
 # bootstrap = "/ip4/1.2.3.4/tcp/9394/p2p/QmPeerId"
 ```
+
+If you want P2P-style direct messaging in the meantime, ADC's
+client-client connections offer direct file transfer and direct messages
+over a hub-and-spoke topology.
 
 ## Key Bindings
 

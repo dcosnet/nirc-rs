@@ -3,13 +3,17 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// Supported chat protocols (Tox removed per design decision).
+/// Supported chat protocols.
+///
+/// BitChat was removed in 0.10.2 pending clarity on Jack Dorsey's BitChat
+/// project and the India courts situation. See NOTICES.md for the full
+/// rationale. The variant will be restored if/when the legal status of the
+/// protocol and its reference implementation is clarified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ProtocolType {
     Irc,
     Matrix,
     Adc,
-    BitChat,
     Discord,
     Stout,
     Spacebar,
@@ -29,7 +33,6 @@ impl ProtocolType {
             ProtocolType::Irc => "IRC",
             ProtocolType::Matrix => "Mtx",
             ProtocolType::Adc => "ADC",
-            ProtocolType::BitChat => "P2P",
             ProtocolType::Discord => "Dsc",
             ProtocolType::Stout => "Sto",
             ProtocolType::Spacebar => "Spc",
@@ -43,7 +46,6 @@ impl ProtocolType {
             ProtocolType::Irc => "IRC",
             ProtocolType::Matrix => "Matrix",
             ProtocolType::Adc => "ADC/DC++",
-            ProtocolType::BitChat => "BitChat",
             ProtocolType::Discord => "Discord",
             ProtocolType::Stout => "Stout",
             ProtocolType::Spacebar => "Spacebar",
@@ -56,13 +58,11 @@ impl ProtocolType {
     /// - IRC channels start with `#`
     /// - Matrix room IDs/aliases use `:` as the homeserver separator
     /// - ADC hubs are commonly referenced as `+hub`
-    /// - BitChat is peer-to-peer (`~` home / personal node)
     pub fn badge(self) -> &'static str {
         match self {
             ProtocolType::Irc => "#",
             ProtocolType::Matrix => ":",
             ProtocolType::Adc => "+",
-            ProtocolType::BitChat => "~",
             ProtocolType::Discord => "D",
             ProtocolType::Stout => "St",
             ProtocolType::Spacebar => "S",
@@ -71,13 +71,12 @@ impl ProtocolType {
     }
 
     /// 8-color NaimColor for protocol indicator (matches NaimPalette categories).
-    /// IRC = cyan (existing), Matrix = magenta, ADC = blue, BitChat = green.
+    /// IRC = cyan, Matrix = magenta, ADC = blue.
     pub fn naim_color(self) -> crate::tui::foundation::NaimColor {
         match self {
             ProtocolType::Irc => crate::tui::foundation::NaimColor::Cyan,
             ProtocolType::Matrix => crate::tui::foundation::NaimColor::Magenta,
             ProtocolType::Adc => crate::tui::foundation::NaimColor::Blue,
-            ProtocolType::BitChat => crate::tui::foundation::NaimColor::Green,
             ProtocolType::Discord => crate::tui::foundation::NaimColor::White,
             ProtocolType::Stout => crate::tui::foundation::NaimColor::Yellow,
             ProtocolType::Spacebar => crate::tui::foundation::NaimColor::Red,
@@ -131,7 +130,6 @@ mod tests {
         assert_eq!(ProtocolType::Irc.tag(), "IRC");
         assert_eq!(ProtocolType::Matrix.tag(), "Mtx");
         assert_eq!(ProtocolType::Adc.tag(), "ADC");
-        assert_eq!(ProtocolType::BitChat.tag(), "P2P");
         assert_eq!(ProtocolType::Discord.tag(), "Dsc");
         assert_eq!(ProtocolType::Stout.tag(), "Sto");
         assert_eq!(ProtocolType::Spacebar.tag(), "Spc");
@@ -143,7 +141,6 @@ mod tests {
         assert_eq!(ProtocolType::Irc.badge(), "#");
         assert_eq!(ProtocolType::Matrix.badge(), ":");
         assert_eq!(ProtocolType::Adc.badge(), "+");
-        assert_eq!(ProtocolType::BitChat.badge(), "~");
         assert_eq!(ProtocolType::Discord.badge(), "D");
         assert_eq!(ProtocolType::Stout.badge(), "St");
         assert_eq!(ProtocolType::Spacebar.badge(), "S");
@@ -156,7 +153,6 @@ mod tests {
         assert_eq!(ProtocolType::Irc.naim_color(), NaimColor::Cyan);
         assert_eq!(ProtocolType::Matrix.naim_color(), NaimColor::Magenta);
         assert_eq!(ProtocolType::Adc.naim_color(), NaimColor::Blue);
-        assert_eq!(ProtocolType::BitChat.naim_color(), NaimColor::Green);
         assert_eq!(ProtocolType::Discord.naim_color(), NaimColor::White);
         assert_eq!(ProtocolType::Stout.naim_color(), NaimColor::Yellow);
         assert_eq!(ProtocolType::Spacebar.naim_color(), NaimColor::Red);
@@ -168,7 +164,6 @@ mod tests {
         assert_eq!(ProtocolType::Irc.label(), "IRC");
         assert_eq!(ProtocolType::Matrix.label(), "Matrix");
         assert_eq!(format!("{}", ProtocolType::Adc), "ADC/DC++");
-        assert_eq!(format!("{}", ProtocolType::BitChat), "BitChat");
         assert_eq!(format!("{}", ProtocolType::Discord), "Discord");
         assert_eq!(format!("{}", ProtocolType::Stout), "Stout");
         assert_eq!(format!("{}", ProtocolType::Spacebar), "Spacebar");

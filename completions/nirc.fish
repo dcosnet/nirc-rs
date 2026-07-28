@@ -1,4 +1,4 @@
-# nirc-rs fish completion for 0.5.0
+# nirc-rs fish completion for 0.10.2
 
 # Disable file completions unless we explicitly want them
 complete -c nirc -f
@@ -15,12 +15,15 @@ complete -c nirc -k -x -a disconnect -d 'Disconnect from protocol'
 complete -c nirc -k -x -a newconn -d 'New connection dialog'
 complete -c nirc -k -x -a server -d 'Switch servers'
 
-# After /connect, offer protocols
+# After /connect, offer protocols (bitchat removed in 0.10.2 — see NOTICES.md)
 complete -c nirc -k -x -a '/connect irc' -d 'Connect via IRC'
 complete -c nirc -k -x -a '/connect matrix' -d 'Connect via Matrix'
 complete -c nirc -k -x -a '/connect adc' -d 'Connect via ADC/DC++'
 complete -c nirc -k -x -a '/connect dc' -d 'Connect via DC++'
-complete -c nirc -k -x -a '/connect bitchat' -d 'Connect via BitChat P2P'
+complete -c nirc -k -x -a '/connect discord' -d 'Connect via Discord'
+complete -c nirc -k -x -a '/connect stout' -d 'Connect via Stout (Discord fork)'
+complete -c nirc -k -x -a '/connect spacebar' -d 'Connect via Spacebar (Discord fork)'
+complete -c nirc -k -x -a '/connect nerimity' -d 'Connect via Nerimity'
 complete -c nirc -k -x -a '/connect revolt' -d 'Connect via Revolt'
 
 # ═══ Messaging ═══
@@ -114,14 +117,31 @@ complete -c nirc -k -x -a '/adc get' -d 'Download file'
 complete -c nirc -k -x -a '/adc download' -d 'Download file'
 complete -c nirc -k -x -a '/adc dl' -d 'Download file'
 
-# ═══ Revolt ═══
+# ═══ Revolt / Discord / Stout / Spacebar / Nerimity ═══
 complete -c nirc -k -x -a '/revolt join' -d 'Join server'
 complete -c nirc -k -x -a '/revolt leave' -d 'Leave server'
 complete -c nirc -k -x -a '/revolt members' -d 'List members'
+complete -c nirc -k -x -a '/revolt servers' -d 'List servers'
+complete -c nirc -k -x -a '/discord join' -d 'Join server'
+complete -c nirc -k -x -a '/discord leave' -d 'Leave server'
+complete -c nirc -k -x -a '/discord members' -d 'List members'
+complete -c nirc -k -x -a '/discord servers' -d 'List servers'
+complete -c nirc -k -x -a '/stout join' -d 'Join server (Stout fork)'
+complete -c nirc -k -x -a '/stout leave' -d 'Leave server (Stout fork)'
+complete -c nirc -k -x -a '/stout members' -d 'List members (Stout fork)'
+complete -c nirc -k -x -a '/stout servers' -d 'List servers (Stout fork)'
+complete -c nirc -k -x -a '/spacebar join' -d 'Join server (Spacebar fork)'
+complete -c nirc -k -x -a '/spacebar leave' -d 'Leave server (Spacebar fork)'
+complete -c nirc -k -x -a '/spacebar members' -d 'List members (Spacebar fork)'
+complete -c nirc -k -x -a '/spacebar servers' -d 'List servers (Spacebar fork)'
+complete -c nirc -k -x -a '/nerimity join' -d 'Join server (Nerimity)'
+complete -c nirc -k -x -a '/nerimity leave' -d 'Leave server (Nerimity)'
+complete -c nirc -k -x -a '/nerimity members' -d 'List members (Nerimity)'
+complete -c nirc -k -x -a '/nerimity servers' -d 'List servers (Nerimity)'
 
-# ═══ BitChat P2P ═══
-complete -c nirc -k -x -a '/bitchat peers' -d 'List P2P peers'
-complete -c nirc -k -x -a '/p2p peers' -d 'List P2P peers'
-complete -c nirc -k -x -a '/bitchat dm' -d 'Send DM'
-complete -c nirc -k -x -a '/bitchat send' -d 'Send file via P2P'
-complete -c nirc -k -x -a '/bitchat sendfile' -d 'Send file via P2P'
+# ═══ Media (0.10.1) ═══
+complete -c nirc -k -x -a '/url' -d 'Open URL in OS default browser'
+complete -c nirc -k -x -a '/video' -d 'Launch video in OS default player'
+complete -c nirc -k -x -a '/image' -d 'Attempt inline image render (falls back to /url)'
+
+# BitChat P2P support was removed in 0.10.2. See NOTICES.md for the rationale.

@@ -357,9 +357,11 @@ async fn main() -> anyhow::Result<()> {
         info!(count = custom_keybindings.len(), "Custom keybindings loaded from config");
     }
 
-    // P2P identity
-    let _p2p_keypair = engine::crypto::NoiseKeypair::generate();
-    info!(fingerprint = %_p2p_keypair.fingerprint, "P2P identity key generated");
+    // Noise identity keypair — used by ADC's encrypted C-C connections.
+    // (BitChat P2P identity generation was removed in 0.10.2; the underlying
+    // Noise primitive is retained because ADC's C-C connections use it.)
+    let _noise_keypair = engine::crypto::NoiseKeypair::generate();
+    info!(fingerprint = %_noise_keypair.fingerprint, "Noise identity key generated");
 
     // Spawn dispatcher with server entries (for TLS/SASL config lookup)
     let mut dispatcher = Dispatcher::new(dispatcher_cmd_rx, event_tx, config.global.nickname.clone());
@@ -1415,11 +1417,14 @@ async fn handle_user_command(
                 "  /adc broadcast <msg>       Broadcast to hub\n",
                 "  /adc get <sid> <path>      Download file from user\n",
                 "\n",
-                "BitChat P2P (0.5.0):\n",
-                "  /connect bitchat <name>    Connect (uses config for listen/bootstrap)\n",
-                "  /bitchat peers             List discovered P2P peers\n",
-                "  /bitchat dm <peer> <msg>   Send a direct message\n",
-                "  /bitchat send <peer> <f>   Send a file via P2P\n",
+                "Media (0.10.1):\n",
+                "  /url <url>                 Open URL in OS default browser\n",
+                "  /video <url>               Launch video in OS default player\n",
+                "  /image <url>               Attempt inline image (falls back to /url)\n",
+                "\n",
+                "Note: BitChat P2P support was removed in 0.10.2 pending clarity on\n",
+                "      Jack Dorsey's BitChat project and the India courts situation.\n",
+                "      See NOTICES.md for the full rationale.\n",
             );
             let msg = ChatMessage::notice(ProtocolType::Irc, "Status", help_text);
             ctx.app.route_message(msg);
@@ -1438,10 +1443,7 @@ async fn handle_user_command(
         Command::NerimityJoin { .. } | Command::NerimityLeave { .. } | Command::NerimityMembers { .. } | Command::NerimityServers => {
             let _ = dispatcher_cmd_tx.send(cmd.clone()).await;
         }
-        Command::BitChatPeers | Command::BitChatDm { .. } | Command::BitChatSendFile { .. } => {
-            // Forward BitChat commands to dispatcher.
-            let _ = dispatcher_cmd_tx.send(cmd.clone()).await;
-        }
+        // NOTE: BitChat command handlers removed in 0.10.2. See NOTICES.md.
         Command::PluginList => {
             let plugins = plugin_manager.list_plugins();
             if plugins.is_empty() {

@@ -4,7 +4,7 @@ use crate::config::ServerEntry;
 use crate::core::command::Command;
 use crate::core::message::ChatMessage;
 use crate::core::protocol::ProtocolType;
-use crate::protocols::{adc::{self, AdcCommand, AdcConfig}, bitchat::{self, BitChatCommand, BitChatConfig}, discord::{self, DiscordCommand, DiscordConfig}, irc::{self, IrcCommand, IrcConfig}, matrix::{self, MatrixCommand, MatrixConfig}, stout::{self, StoutCommand, StoutConfig}, spacebar::{self, SpacebarCommand, SpacebarConfig}, nerimity::{self, NerimityCommand, NerimityConfig}};
+use crate::protocols::{adc::{self, AdcCommand, AdcConfig}, discord::{self, DiscordCommand, DiscordConfig}, irc::{self, IrcCommand, IrcConfig}, matrix::{self, MatrixCommand, MatrixConfig}, stout::{self, StoutCommand, StoutConfig}, spacebar::{self, SpacebarCommand, SpacebarConfig}, nerimity::{self, NerimityCommand, NerimityConfig}};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -18,7 +18,6 @@ pub enum ProtocolCommand {
     Irc(IrcCommand),
     Adc(AdcCommand),
     Matrix(MatrixCommand),
-    BitChat(BitChatCommand),
     Discord(DiscordCommand),
     Stout(StoutCommand),
     Spacebar(SpacebarCommand),
@@ -121,7 +120,6 @@ impl Dispatcher {
             ProtocolType::Irc => self.connect_irc(server).await,
             ProtocolType::Adc => self.connect_adc(server).await,
             ProtocolType::Matrix => self.connect_matrix(server).await,
-            ProtocolType::BitChat => self.connect_bitchat(server).await,
             ProtocolType::Discord => self.connect_discord(server).await,
             ProtocolType::Stout => self.connect_stout(server).await,
             ProtocolType::Spacebar => self.connect_spacebar(server).await,
@@ -338,36 +336,7 @@ impl Dispatcher {
         Ok(())
     }
 
-    async fn connect_bitchat(&mut self, server: &str) -> anyhow::Result<()> {
-        let (proto_tx, mut proto_rx) = mpsc::channel::<ProtocolCommand>(64);
-        let (bc_cmd_tx, bc_cmd_rx) = mpsc::channel::<BitChatCommand>(64);
-        tokio::spawn(async move {
-            while let Some(ProtocolCommand::BitChat(cmd)) = proto_rx.recv().await {
-                if bc_cmd_tx.send(cmd).await.is_err() { break; }
-            }
-        });
-
-        // Look up ServerEntry for BitChat-specific config (bootstrap node).
-        let entry = self.server_entries.iter()
-            .find(|e| e.name == server || e.address == server).cloned();
-        let listen_addr = entry.as_ref()
-            .map(|e| e.address.clone())
-            .unwrap_or_else(|| server.to_owned());
-        let bootstrap = entry.as_ref().and_then(|e| e.extra.get("bootstrap").cloned());
-
-        let config = BitChatConfig {
-            listen_addr,
-            nickname: self.nickname.clone(),
-            bootstrap,
-            tx: self.msg_tx.clone(),
-        };
-        let addr_owned = server.to_owned();
-        tokio::spawn(async move { match bitchat::run_bitchat(config, bc_cmd_rx).await { Ok(()) => info!(%addr_owned, "BitChat stopped"), Err(e) => error!(%addr_owned, %e, "BitChat error") } });
-        self.protocol_channels.insert(ProtocolType::BitChat, proto_tx.clone());
-        self.handles.push(ProtocolHandle { protocol: ProtocolType::BitChat, server: server.to_owned(), cmd_tx: proto_tx });
-        let _ = self.event_tx.send(DispatcherEvent::ProtocolConnected { protocol: ProtocolType::BitChat, server: server.to_owned() }).await;
-        Ok(())
-    }
+    // NOTE: connect_bitchat() was removed in 0.10.2. See NOTICES.md.
 
     /// Connect Stout (Discord-API-compatible self-hosted platform).
     async fn connect_stout(&mut self, server: &str) -> anyhow::Result<()> {
@@ -550,7 +519,6 @@ impl Dispatcher {
                     ("IRC", ProtocolType::Irc),
                     ("Mtx", ProtocolType::Matrix),
                     ("ADC", ProtocolType::Adc),
-                    ("P2P", ProtocolType::BitChat),
                     ("Dsc", ProtocolType::Discord),
                     ("Sto", ProtocolType::Stout),
                     ("Spc", ProtocolType::Spacebar),
@@ -579,7 +547,6 @@ impl Dispatcher {
                     ProtocolType::Irc => ProtocolCommand::Irc(IrcCommand::Msg { target: target.clone(), body: body.clone() }),
                     ProtocolType::Matrix => ProtocolCommand::Matrix(MatrixCommand::Msg { room_id: target.clone(), body: body.clone() }),
                     ProtocolType::Adc => ProtocolCommand::Adc(AdcCommand::Msg { target_sid: target.clone(), body: body.clone() }),
-                    ProtocolType::BitChat => ProtocolCommand::BitChat(BitChatCommand::Chat { body: body.clone() }),
                     ProtocolType::Discord => ProtocolCommand::Discord(DiscordCommand::Msg { channel_id: target.clone(), body: body.clone() }),
                     ProtocolType::Stout => ProtocolCommand::Stout(StoutCommand::Msg { channel_id: target.clone(), body: body.clone() }),
                     ProtocolType::Spacebar => ProtocolCommand::Spacebar(SpacebarCommand::Msg { channel_id: target.clone(), body: body.clone() }),
@@ -599,7 +566,6 @@ impl Dispatcher {
                     ProtocolType::Spacebar => ProtocolCommand::Spacebar(SpacebarCommand::Emote { channel_id: target.clone(), body }),
                     ProtocolType::Nerimity => ProtocolCommand::Nerimity(NerimityCommand::Emote { channel_id: target.clone(), body }),
                     ProtocolType::Adc => ProtocolCommand::Adc(AdcCommand::Msg { target_sid: target.clone(), body: format!("* {} {}", nickname, body) }),
-                    ProtocolType::BitChat => ProtocolCommand::BitChat(BitChatCommand::Chat { body: format!("* {} {}", nickname, body) }),
                 }).await;
             }
             Command::Names { channel } => { self.send_irc(IrcCommand::Names(channel)).await; }
@@ -720,7 +686,6 @@ impl Dispatcher {
                     ProtocolType::Irc => ProtocolCommand::Irc(IrcCommand::Msg { target: target.clone(), body: msg.clone() }),
                     ProtocolType::Matrix => ProtocolCommand::Matrix(MatrixCommand::Msg { room_id: target.clone(), body: msg.clone() }),
                     ProtocolType::Adc => ProtocolCommand::Adc(AdcCommand::Msg { target_sid: target.clone(), body: msg.clone() }),
-                    ProtocolType::BitChat => ProtocolCommand::BitChat(BitChatCommand::Chat { body: msg.clone() }),
                     ProtocolType::Discord => ProtocolCommand::Discord(DiscordCommand::Msg { channel_id: target.clone(), body: msg.clone() }),
                     ProtocolType::Stout => ProtocolCommand::Stout(StoutCommand::Msg { channel_id: target.clone(), body: msg.clone() }),
                     ProtocolType::Spacebar => ProtocolCommand::Spacebar(SpacebarCommand::Msg { channel_id: target.clone(), body: msg.clone() }),
@@ -1001,18 +966,17 @@ impl Dispatcher {
                 self.send_to_protocol(ProtocolType::Nerimity,
                     |_| ProtocolCommand::Nerimity(NerimityCommand::ListServers)).await;
             }
-            // ─── BitChat (P2P) commands ─────────────────────
-            Command::BitChatPeers => {
-                self.send_to_protocol(ProtocolType::BitChat,
-                    |_| ProtocolCommand::BitChat(BitChatCommand::ListPeers)).await;
-            }
-            Command::BitChatDm { peer_id, body } => {
-                self.send_to_protocol(ProtocolType::BitChat,
-                    |_| ProtocolCommand::BitChat(BitChatCommand::Direct { peer_id, body })).await;
-            }
-            Command::BitChatSendFile { peer_id, path } => {
-                self.send_to_protocol(ProtocolType::BitChat,
-                    |_| ProtocolCommand::BitChat(BitChatCommand::SendFile { peer_id, path })).await;
+            // NOTE: BitChat (P2P) command handlers removed in 0.10.2.
+            // See NOTICES.md for the rationale.
+            //
+            // Media commands (0.10.1): /url, /video, /image are handled
+            // entirely in main.rs's handle_user_command (they call
+            // tui::media::open_external locally and never touch the
+            // network). They should never reach the dispatcher, but the
+            // match must be exhaustive — explicit no-op arms document
+            // that intent and silence the compiler.
+            Command::Url { .. } | Command::Video { .. } | Command::Image { .. } => {
+                debug!("media command reached dispatcher — should have been handled locally");
             }
         }
     }
@@ -1090,7 +1054,6 @@ impl Dispatcher {
             ProtocolType::Irc => ProtocolCommand::Irc(IrcCommand::Quit(None)),
             ProtocolType::Adc => ProtocolCommand::Adc(AdcCommand::Quit),
             ProtocolType::Matrix => ProtocolCommand::Matrix(MatrixCommand::Quit),
-            ProtocolType::BitChat => ProtocolCommand::BitChat(BitChatCommand::Quit),
             ProtocolType::Discord => ProtocolCommand::Discord(DiscordCommand::Quit),
             ProtocolType::Stout => ProtocolCommand::Stout(StoutCommand::Quit),
             ProtocolType::Spacebar => ProtocolCommand::Spacebar(SpacebarCommand::Quit),

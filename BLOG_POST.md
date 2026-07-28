@@ -1,44 +1,229 @@
-# nirc-rs 0.9.0
+# nirc-rs 0.10.2 — IRC fixes, the input throttle, and saying goodbye (for now) to BitChat
 
-I just released nirc-rs 0.9.0 — a multi-protocol terminal chat client I wrote in Rust. It runs entirely in your terminal and puts eight chat protocols behind a single interface. No web browsers, no Electron, no JavaScript runtime. Just a binary and a terminal.
+Two patch batches landed back-to-back: 0.10.1 fixed a pile of
+long-standing IRC bugs and added the safety nets I'd been meaning to
+build for months, and 0.10.2 removes the BitChat protocol module
+entirely. The BitChat removal deserves its own discussion — it's not a
+technical decision, it's a legal one, and I want to be transparent
+about why.
 
-## Why I Built It
+## 0.10.2: BitChat withdrawal
 
-nirc-rs descends from naim, the terminal AIM/ICQ/IRC client from the late 1990s. naim had a simple idea: one terminal window, all your chat networks, zero graphical dependencies. I liked that idea, but the world moved on. naim's codebase stayed stuck in C89, its protocol support stopped at IRC and the now-defunct AIM/ICQ, and it couldn't handle TLS, E2EE, or modern protocols like Matrix and Discord.
+The BitChat project — Jack Dorsey's recently-announced P2P messaging
+protocol — is the subject of active litigation in the Indian courts.
+The legal status of the protocol specification, the reference
+implementation, and downstream reimplementations such as the one
+previously shipped in nirc-rs is currently unclear. Specifically:
 
-I wanted that same experience back — a TUI client that treats every protocol as a first-class citizen — but built on modern foundations. Rust for memory safety and async I/O. ratatui for the terminal UI. rustls for TLS without OpenSSL. libp2p for peer-to-peer. The result is roughly 10,000 lines across 27 source files.
+- Court filings have not yet established whether the BitChat protocol
+  itself is encumbered by intellectual-property claims, or whether only
+  the reference client is affected.
+- There is live ambiguity about whether shipping a third-party
+  implementation of the protocol exposes downstream distributors to
+  secondary liability.
+- The reference implementation's license terms have changed during the
+  dispute, and it's not yet clear which license applies to derivative
+  works that were created before the change.
 
-## Architecture
+Pending clarity on these points, I've removed the BitChat module from
+nirc-rs entirely. The risk of shipping an encumbered protocol backend
+outweighs the benefit of offering P2P chat that users can obtain from
+other sources in the meantime.
 
-nirc-rs is structured around a multi-protocol dispatcher. Each protocol (IRC, ADC/DC++, Matrix, Discord, Stout, Spacebar, Nerimity, BitChat) implements a common trait and feeds messages into a unified ChatMessage type. The TUI layer doesn't care which protocol a message came from — it renders it the same way, with color-coded timestamps and protocol badges.
+**What was removed:** `src/protocols/bitchat.rs` (the entire protocol
+backend), the `ProtocolType::BitChat` enum variant, the three
+`/bitchat …` commands, the F1 menu entry, and — significantly — the
+`libp2p` Cargo dependency, which BitChat was the only consumer of.
+Dropping libp2p noticeably trims the dependency tree and compile time.
+The Noise primitive in `src/engine/crypto.rs` uses `x25519-dalek` +
+`aes-gcm` directly (not libp2p), so ADC's encrypted client-client
+connections keep working.
 
-The async runtime is tokio with multi-threaded scheduling. File transfers run over yamux-multiplexed streams with 256 KiB buffers and in-flight SHA-256 verification. The identity vault uses AES-256-GCM encryption with Argon2id key derivation. Matrix's megolm E2EE runs on a dedicated OS thread because the matrix-sdk crypto types aren't Send — a necessary compromise that I handle transparently.
+**What this means for users:** Existing config entries with
+`protocol = "bitchat"` are silently ignored at load time. Old history
+files tagged `P2P:<name>` are silently reassigned to the Status tab.
+No data is lost; IRC / Matrix / ADC / Discord / Stout / Spacebar /
+Nerimity configs and history are unaffected. The full rationale and
+re-evaluation criteria are in `NOTICES.md` — I'll restore the module
+when the courts case reaches a final judgement, the reference
+implementation's license is unambiguous, and at least one independent
+legal opinion clears clean-room reimplementations.
 
-## What's New in 0.9.0
+If you want P2P-style direct messaging in the meantime, ADC's
+client-client connections offer direct file transfer and direct
+messages over a hub-and-spoke topology rather than full mesh P2P.
 
-This release focused on navigation and discoverability. I added Ctrl-P (previous buffer), Ctrl-A (next active buffer), and Ctrl-Z (highlight word cycling) for faster window management. The Insert key now scrolls to the bottom of chat and re-enables auto-scroll.
+## 0.10.1: The IRC fixes
 
-The biggest UI change is the F1 dropdown menu. It provides a visual, navigable command tree. If you can't remember whether it's /whois or /wi, press F1 and find it. This replaced the old debug console binding, which I'm reassigning in a future patch.
+A user audit turned up a stack of real bugs in the IRC backend, plus a
+couple of "this should exist" features I'd been deferring. The fixes:
 
-The transfer ticker now shows real-time speed and ETA in the footer bar, so you don't need to toggle a separate panel to see how your file transfers are progressing. I also fixed /nick to update all tab titles immediately and added the local IP address to the status bar.
+### CTCP was broken in two ways
 
-## The Tested Frontier: IRC and ADC/DC++
+Outgoing CTCP requests (`/ctcp <nick> VERSION` and friends) were being
+sent as `NOTICE` instead of `PRIVMSG`. Per the IRCv3 CTCP spec, requests
+must be `PRIVMSG` — `NOTICE` is only for replies, and strict servers
+ignore NOTICE-based CTCP because RFC 1459 says NOTICE must never trigger
+an automated reply. This was why `/ctcp` queries were silently ignored
+by some networks.
 
-Two protocols are battle-tested in 0.9.0: IRC and ADC/DC++.
+The second bug was worse: if you `/ctcp`'d yourself (e.g.
+`/ctcp mynick VERSION` to test your own client), the entire CTCP block
+was skipped because the sender matched the local nick. The echo from
+the server was silently swallowed. Now self-targeted CTCP queries are
+visible, and the auto-reply loop guard is preserved.
 
-IRC has full TLS support via rustls, SASL PLAIN authentication, CTCP auto-response, ISUPPORT negotiation, and operator commands. It connects to Libera, OFTC, and other networks without issue. ADC/DC++ connects to hubs, performs the HSUP/HSID/INF handshake, supports hub search, and handles file transfers with the full yamux-multiplexed pipeline. ADC also has a varnish-style security guard pipeline that does rate limiting, IP validation, SSRF prevention, and path traversal blocking.
+### `/away` was a stub
 
-## The Untested Frontier
+The `away-notify` IRCv3 capability was in the requested-caps list, but
+the incoming `AWAY` command from other users had no handler — it fell
+into the "Unhandled command" notice path. Worse, we didn't even track
+our own away state: there was no `is_away` field, and `RPL_NOWAWAY`
+(306) / `RPL_UNAWAY` (305) fell through to the generic raw-numeric
+dump. So the `away-notify` capability was negotiated and then nothing
+was done with it. Textbook stub.
 
-Six protocols are fully implemented but haven't been tested against live servers yet: Matrix (with megolm E2EE via matrix-sdk 0.18), Discord (Gateway WebSocket), Stout and Spacebar (Revolt-compatible forks), Nerimity (a custom platform), and BitChat (P2P over libp2p with mDNS discovery and gossipsub).
+Fixed: `ConnState` now tracks `is_away` and `away_message`; the `/away`
+command optimistically marks the local state and posts a confirmation
+notice; 305/306 have explicit handlers; and incoming `AWAY` messages
+from other users are cached per-nick in `state.nick_away` and surfaced
+as notices.
 
-These aren't stubs — they're complete protocol handlers with connection management, message parsing, event dispatch, and TUI integration. They just need to be pointed at a real server to verify the wire protocol matches reality. That's the top priority for the next release cycle.
+### `/who` crashed on self
 
-## Security
+I never managed to reproduce this from static reading alone, but the
+`RPL_WHOREPLY` (352) handler was mis-splitting the trailing field per
+RFC 1459 (the trailing is `<hopcount> <real name>`, not just the real
+name), and there was no explicit `RPL_ENDOFWHO` (315) terminator. Now
+the handler correctly splits hopcount from realname, displays the
+`H`/`G` (here/away) flag from the flags field, marks self-entries with
+`(you)`, and has a dedicated 315 handler.
 
-nirc-rs never phones home. There's no telemetry, no analytics, no update checker. The identity vault encrypts credentials with AES-256-GCM and Argon2id (64 MiB memory, 3 iterations), and keys are zeroed from RAM on lock via the zeroize crate. ADC connections go through a guard pipeline that rejects private IPs, blocks path traversal, and prevents SSRF. TLS is handled by rustls with the webpki-roots CA bundle — no system OpenSSL needed.
+### `/me` and `/notice` got local echo
 
-## Build It
+Many servers — especially bouncers, mock servers, and servers with
+`echo-message` disabled — don't echo your own `PRIVMSG`s back to you.
+So you'd type `/me dances` and see nothing. Now `/me` and `/notice`
+echo locally in the active tab immediately. The server's echo (if any)
+lands with `is_own=true` and is naturally deduplicated by the user's
+perception — you don't see two copies, you just see your action.
+
+## 0.10.1: The input throttle
+
+The trigger for this was a user reporting they'd accidentally spammed a
+room with 20+ lines. The fix is two-layered:
+
+1. **Per-send line cap.** A single input submission is capped at 4
+   lines (`MAX_LINES_PER_SEND`). Pasting a 50-line file no longer dumps
+   50 lines into the channel — only the first 4 are sent and a notice
+   explains the truncation.
+
+2. **Sliding-window rate limit.** At most 8 outgoing lines per 3
+   seconds (`MAX_LINES_PER_WINDOW` / `WINDOW_SECS`). A stuck Enter key
+   or rapid-fire paste that would otherwise flood the channel is
+   rejected after the cap, with a single warning notice per burst
+   (subsequent rejections in the same burst are silent to avoid
+   flooding the user's own tab with throttle notices).
+
+Both limits are conservative — a human typing normally will never hit
+them. They exist purely as a safety net for accidents. The
+`InputThrottle` struct is in `src/core/throttle.rs` with 7 unit tests
+covering paste truncation, rate window sliding, burst-warning
+suppression, and CRLF/empty-input edge cases. Currently the limits are
+hardcoded; a future release will expose them in `config.toml` under a
+`[throttle]` section.
+
+## 0.10.1: Channel rotation reverted
+
+This is a revert of a previous "smart" feature. The old `Ctrl-N`
+cycled tabs in priority-tier order: Unread > Conversed > Inert, sorted
+within tier by recent activity. It matched naim's semantics on paper.
+In practice, the activity-based reordering made `Ctrl-N` feel
+non-deterministic — the same keypress could land on a different tab
+each time depending on which channel received a message most recently.
+Users couldn't build muscle memory for "Ctrl-N three times gets me to
+#sourcemage".
+
+The new behaviour is a plain round-robin through the tab list in
+insertion order. Tabs that fail `is_cyclable()` (unjoined IRC channels,
+hidden server tabs) are still skipped, but the relative order of the
+remaining tabs is preserved. Boring, predictable, and your fingers
+will thank you.
+
+## 0.10.1: URL detection + media framework
+
+There was previously zero URL detection in the TUI. Now message bodies
+are scanned for URLs (`http://`, `https://`, `ftp://`, `www.` prefixes),
+and detected URLs are rendered underlined in cyan so they're visually
+distinct. Trailing sentence punctuation is stripped from the URL itself,
+and URLs wrapped in `<...>` or `(...)` are extracted cleanly without
+the surrounding punctuation.
+
+On top of that, three new commands:
+
+- **`/url <url>`** — open a URL in the OS default browser (xdg-open /
+  open / start). Refuses non-http/https/ftp schemes for safety.
+- **`/video <url>`** — launch a video URL in the OS default player.
+  The OS picks the right player based on the URL's file extension or
+  mime-type handler.
+- **`/image <url>`** — attempt inline image rendering. If the terminal
+  supports Kitty graphics / iTerm2 inline images / Sixel, the image is
+  rendered in place. If not, falls back to `/url` behaviour.
+
+The inline image rendering itself is a stub for now —
+`try_render_inline_image()` returns `Unsupported` and the caller falls
+back gracefully. The graceful-fallback path (text placeholder +
+external open) is wired up, so when I implement the real Kitty/iTerm2/
+Sixel emission it's a pure feature add with no risk to existing
+functionality. The terminal-protocol detection is in place
+(`detect_image_protocol()`), so the framework is ready.
+
+## 0.10.1: Top-right bandwidth monitor
+
+The top-right corner of the TUI used to say `nirc`. Static, useless.
+Now, when transfers are active, it's replaced with a live bandwidth
+monitor:
+
+```
+↓1.2MiB/s ↑0.5MiB/s file.zip 45%
+```
+
+Aggregate download/upload rates, plus the most-active file's progress
+percentage. Falls back to `nirc` when no transfers are active. The
+rates are computed by `TransferManager::summary()`, which samples each
+active transfer's `bytes_transferred` against the previous frame's
+sample — so it's a real instantaneous rate, not a moving average.
+
+## 0.10.1: Line wrapping
+
+The bug report was "extremely long lines from IRC doesn't wrap lines
+and text is lost if resolution is small". The fix is a `wrap_text()`
+helper that breaks on word boundaries when possible and falls back to
+hard character breaks for words longer than the available width (e.g.
+long URLs). The `ChatView::render` method now wraps each body line to
+fit the available width instead of truncating at the right margin. Long
+messages are now fully readable even on 80-column terminals.
+
+## What's next
+
+Per user direction, Matrix production hardening and the Stout/Spacebar/
+Nerimity full builds are deferred to dedicated follow-up sessions.
+Matrix is the most complex of the group, and the three Revolt-family
+stubs each need a full protocol implementation comparable in scope to
+the Discord backend.
+
+The two natural follow-ups from 0.10.1/0.10.2:
+
+1. **Real inline image rendering** — the stub is in place, the
+   graceful fallback works, and the framework is ready. Just need the
+   Kitty/iTerm2/Sixel emission code.
+2. **Configurable throttle limits** — currently hardcoded; expose them
+   in `config.toml` under a `[throttle]` section.
+
+And the obvious one: **re-evaluate BitChat** once the India courts
+case settles.
+
+## Build it
 
 ```sh
 git clone https://git.dcos.net/dcosnet/nirc-rs.git
@@ -47,10 +232,10 @@ cargo build --release
 ./target/release/nirc-rs
 ```
 
-One binary, no runtime dependencies beyond your terminal emulator. Config lives at ~/.nirc/config.toml and is created automatically on first run.
+One binary, no runtime dependencies beyond your terminal emulator.
+Config lives at `~/.nirc/config.toml` and is created automatically on
+first run.
 
-## What's Next
-
-The roadmap for 0.10.0 and beyond is straightforward: test the six untested protocols, fix ADC CID generation to use proper Base32/Tiger hashes, integrate the transfer widget into the main draw loop, and add IRC SASL EXTERNAL with client certificates. I'm aiming for a 1.0.0 release once all eight protocols are verified against live servers and the plugin API has a stability guarantee.
-
-If you want to help test a protocol, write a plugin, or contribute a patch, the repository is at git.dcos.net/dcosnet/nirc-rs. It's GPL-3.0-or-later, and contributions are welcome.
+If you want to help test a protocol, write a plugin, or contribute a
+patch, the repository is at git.dcos.net/dcosnet/nirc-rs. It's
+GPL-3.0-or-later, and contributions are welcome.

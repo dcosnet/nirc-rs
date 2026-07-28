@@ -1,7 +1,7 @@
 #compdef nirc nirc-rs
-# nirc-rs zsh completion for 0.5.0
+# nirc-rs zsh completion for 0.10.2
 
-local -a subcommands protocols matrix_cmds adc_cmds revolt_cmds bitchat_cmds
+local -a subcommands protocols matrix_cmds adc_cmds revolt_cmds
 
 subcommands=(
     'connect:Connect to a server'
@@ -64,16 +64,25 @@ subcommands=(
     'dc:Alias for /adc'
     'revolt:Revolt protocol commands'
     'stoat:Alias for /revolt'
-    'bitchat:BitChat P2P commands'
-    'p2p:Alias for /bitchat'
+    'discord:Discord protocol commands'
+    'stout:Alias for /discord (Stout fork)'
+    'spacebar:Spacebar protocol commands'
+    'nerimity:Nerimity protocol commands'
+    'url:Open URL in OS default browser'
+    'video:Launch video in OS default player'
+    'image:Attempt inline image render'
 )
 
+# Protocols for /connect (bitchat removed in 0.10.2 — see NOTICES.md)
 protocols=(
     'irc:IRC protocol'
     'matrix:Matrix protocol'
     'adc:ADC/DC++ protocol'
     'dc:Alias for adc'
-    'bitchat:BitChat P2P'
+    'discord:Discord protocol'
+    'stout:Stout (Discord-API fork)'
+    'spacebar:Spacebar (Discord-API fork)'
+    'nerimity:Nerimity (custom platform)'
     'revolt:Revolt protocol'
     'stoat:Alias for revolt'
 )
@@ -107,15 +116,7 @@ revolt_cmds=(
     'join:Join server'
     'leave:Leave server'
     'members:List members'
-)
-
-bitchat_cmds=(
-    'peers:List P2P peers'
-    'dm:Send direct message'
-    'msg:Send direct message'
-    'send:Send file'
-    'sendfile:Send file'
-    'list:List P2P peers'
+    'servers:List servers'
 )
 
 _nirc_subcommand() {
@@ -130,16 +131,13 @@ _nirc_subcommand() {
         adc|dc)
             _describe 'adc-command' adc_cmds
             ;;
-        revolt|stoat)
+        revolt|stoat|discord|spacebar|nerimity)
             _describe 'revolt-command' revolt_cmds
-            ;;
-        bitchat|p2p)
-            _describe 'bitchat-command' bitchat_cmds
             ;;
         sendfile|source|acceptfile)
             _files
             ;;
-        'adc get'|'adc download'|'adc dl'|'bitchat send'|'bitchat sendfile'|'p2p send')
+        'adc get'|'adc download'|'adc dl')
             _files
             ;;
     esac

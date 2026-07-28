@@ -1,9 +1,9 @@
 .\" nirc-rs 
 .\" Copyright (C) 2025 Jeremy Anderson
 .\" SPDX-License-Identifier: GPL-3.0-or-later
-.TH NIRC 1 "2025-07-19" "nirc-rs 0.5.0" "User Commands"
+.TH NIRC 1 "2026-07-29" "nirc-rs 0.10.2" "User Commands"
 .SH NAME
-nirc \- multi-protocol terminal chat client (IRC, Matrix, ADC/DC++, Revolt, BitChat P2P)
+nirc \- multi-protocol terminal chat client (IRC, Matrix, ADC/DC++, Discord, Stout, Spacebar, Nerimity)
 .SH SYNOPSIS
 .B nirc
 [\fIOPTIONS\fR]
@@ -33,9 +33,14 @@ Revolt/Stoat (0.5.0+)
 REST + JSON WebSocket client with email/password or bot-token auth,
 server join/leave, member listing, session token persistence.
 .TP
-BitChat P2P (0.5.0+)
-libp2p Gossipsub chat, mDNS local discovery, Identify remote discovery,
-direct messages, P2P file transfer via request-response.
+Discord / Stout / Spacebar / Nerimity (0.6.0+)
+REST + WebSocket clients for Discord-API-compatible and custom platforms.
+.PP
+Note: BitChat P2P support was withdrawn in 0.10.2 pending clarity on
+Jack Dorsey's BitChat project and the India courts situation.
+See
+.I NOTICES.md
+for the full rationale.
 .SH OPTIONS
 .TP
 .B \-h, \-\-help
@@ -88,8 +93,12 @@ is one of
 .BR matrix ,
 .BR adc ,
 .BR dc ,
-.BR bitchat ,
+.BR discord ,
+.BR stout ,
+.BR spacebar ,
+.BR nerimity ,
 .BR revolt .
+(BitChat was removed in 0.10.2 — see NOTICES.md.)
 .TP
 .B /disconnect [protocol]
 Disconnect from a specific protocol, or all.
@@ -264,19 +273,13 @@ Leave a server.
 .TP
 .B /revolt members <server_id>
 List server members.
-.SS BitChat P2P
-.TP
-.B /bitchat peers
-.B /p2p peers
-List discovered P2P peers.
-.TP
-.B /bitchat dm <peer_id> <message>
-.B /p2p msg <peer_id> <message>
-Send a direct message.
-.TP
-.B /bitchat send <peer_id> <path>
-.B /p2p send <peer_id> <path>
-Send a file via P2P.
+.SS BitChat P2P \(em Removed in 0.10.2
+BitChat support was withdrawn pending clarity on Jack Dorsey's BitChat
+project and the India courts situation. See
+.I NOTICES.md
+for the full rationale. Existing config entries with
+.B protocol = "bitchat"
+are silently ignored at load time.
 .SS Window Management
 .TP
 .B /win [N]
@@ -399,12 +402,9 @@ password = "hunter2"
 .fi
 .PP
 .nf
-[[servers]]
-name = "bitchat"
-protocol = "bitchat"
-address = "/ip4/0.0.0.0/tcp/9394"
-[servers.extra]
-bootstrap = "/ip4/1.2.3.4/tcp/9394/p2p/QmPeerId"
+# BitChat server entries are no longer accepted (removed in 0.10.2).
+# Any [[servers]] block with protocol = "bitchat" is silently ignored.
+# See NOTICES.md for the rationale.
 .fi
 .SH FILES
 .TP

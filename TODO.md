@@ -16,11 +16,11 @@ _None at this time._
 
 - [ ] **Test Discord protocol against a live server** — The Discord implementation uses Gateway WebSocket and REST API but has not been tested. Need to verify connection, event handling, and message send/receive.
 
-- [ ] **Test remaining protocols** — Stout, Spacebar, Nerimity, and BitChat are all fully implemented but untested. Each needs a live server/peer to verify:
+- [ ] **Test remaining protocols** — Stout, Spacebar, Nerimity are all fully implemented but untested. Each needs a live server/peer to verify:
   - [ ] Stout (Revolt-compatible fork)
   - [ ] Spacebar (Revolt fork)
   - [ ] Nerimity (custom platform)
-  - [ ] BitChat (P2P, libp2p, mDNS discovery)
+  (BitChat was on this list but was withdrawn in 0.10.2 — see NOTICES.md.)
 
 - [ ] **Inline image rendering (real implementation)** — The `try_render_inline_image()` function in `src/tui/media.rs` is currently a stub returning `Unsupported`. The real implementation needs to:
   - Fetch image bytes via reqwest (with a 4 MiB size cap)
@@ -70,6 +70,7 @@ _None at this time._
 
 ## Completed
 
+- [x] **0.10.2: BitChat protocol module withdrawn** — Removed `src/protocols/bitchat.rs` and all integrations pending clarity on Jack Dorsey's BitChat project and the India courts situation. Dropped `libp2p` dependency. See NOTICES.md for the full rationale and re-evaluation criteria.
 - [x] **0.10.1: CTCP spec compliance** — Outgoing CTCP requests now use PRIVMSG (not NOTICE) per the IRCv3 CTCP spec.
 - [x] **0.10.1: Self-targeted CTCP visible** — `/ctcp mynick VERSION` now displays the request in the relevant tab instead of being silently swallowed.
 - [x] **0.10.1: /away tracking** — `is_away` / `away_message` tracked in ConnState; RPL_NOWAWAY (306) / RPL_UNAWAY (305) explicitly handled.

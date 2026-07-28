@@ -1,8 +1,8 @@
 # Maintainer: Jeremy Anderson <noreply@dcos.net>
 pkgname=nirc-rs
-pkgver=0.8.1
+pkgver=0.10.2
 pkgrel=1
-pkgdesc="multi-protocol terminal chat client (IRC, Matrix, ADC/DC++, Revolt, BitChat P2P)"
+pkgdesc="multi-protocol terminal chat client (IRC, Matrix, ADC/DC++, Discord, Stout, Spacebar, Nerimity)"
 arch=('x86_64' 'aarch64')
 url="https://git.dcos.net/dcosnet/nirc-rs"
 license=('GPL-3.0-or-later')

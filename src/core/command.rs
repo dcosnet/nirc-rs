@@ -226,13 +226,9 @@ pub enum Command {
     NerimityMembers { server_id: String },
     NerimityServers,
 
-    // ─── Phase F — BitChat (P2P) commands ────────────────────
-    /// `/bitchat peers` — list discovered P2P peers.
-    BitChatPeers,
-    /// `/bitchat dm <peer_id> <message>` — send a direct message.
-    BitChatDm { peer_id: String, body: String },
-    /// `/bitchat send <peer_id> <path>` — send a file via P2P.
-    BitChatSendFile { peer_id: String, path: String },
+    // NOTE: BitChat (P2P) commands were removed in 0.10.2 pending clarity
+    // on Jack Dorsey's BitChat project and the India courts situation.
+    // See NOTICES.md for the full rationale.
 
     // ─── N-3.1: Plugin management commands ────────────────────────────
     /// `/plugins` — list loaded plugins.
@@ -370,7 +366,6 @@ pub fn parse_command(input: &str) -> Option<Command> {
                 "matrix" | "mtx" => ProtocolType::Matrix,
                 "discord" | "dc" => ProtocolType::Discord,
                 "adc" => ProtocolType::Adc,
-                "bitchat" | "bc" | "p2p" => ProtocolType::BitChat,
                 "stout" => ProtocolType::Stout,
                 "spacebar" | "sb" => ProtocolType::Spacebar,
                 "nerimity" | "nm" => ProtocolType::Nerimity,
@@ -627,24 +622,8 @@ pub fn parse_command(input: &str) -> Option<Command> {
             }
         }
 
-        // ─── BitChat (P2P) commands ────────────────────────
-        "bitchat" | "p2p" => {
-            let sub = args.first().map(|s| s.to_lowercase());
-            match sub.as_deref() {
-                Some("peers") | Some("list") => Some(Command::BitChatPeers),
-                Some("dm") | Some("msg") => {
-                    let peer_id = args.get(1)?.clone();
-                    let body = if args.len() > 2 { args[2..].join(" ") } else { None? };
-                    Some(Command::BitChatDm { peer_id, body })
-                }
-                Some("send") | Some("sendfile") | Some("file") => {
-                    let peer_id = args.get(1)?.clone();
-                    let path = args.get(2)?.clone();
-                    Some(Command::BitChatSendFile { peer_id, path })
-                }
-                _ => None,
-            }
-        }
+        // NOTE: `/bitchat` and `/p2p` commands removed in 0.10.2.
+        // See NOTICES.md for the rationale.
 
         // ─── N-3.1: Plugin management commands ────────────────────────
         "plugins" | "plugin-list" => Some(Command::PluginList),
@@ -660,7 +639,10 @@ pub fn parse_command(input: &str) -> Option<Command> {
         // All three accept a single URL argument. The URL is taken as the
         // full remainder of the input (so spaces in URLs are preserved,
         // though URLs shouldn't contain unencoded spaces anyway).
-        "url" | "open" | "browse" => Some(Command::Url { target: args.join(" ") }),
+        // NOTE: "open" is intentionally NOT an alias here — it's already
+        // bound to Command::Open (the /query / /open PM-window command)
+        // at the earlier match arm. Use "url" or "browse" instead.
+        "url" | "browse" => Some(Command::Url { target: args.join(" ") }),
         "video" | "play" => Some(Command::Video { target: args.join(" ") }),
         "image" | "img" | "photo" => Some(Command::Image { target: args.join(" ") }),
 
@@ -707,7 +689,6 @@ impl FromStr for ProtocolType {
             "irc" => Ok(ProtocolType::Irc),
             "matrix" => Ok(ProtocolType::Matrix),
             "adc" | "dc" | "dc++" => Ok(ProtocolType::Adc),
-            "bitchat" => Ok(ProtocolType::BitChat),
             "discord" => Ok(ProtocolType::Discord),
             "stout" => Ok(ProtocolType::Stout),
             "spacebar" => Ok(ProtocolType::Spacebar),

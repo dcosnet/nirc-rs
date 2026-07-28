@@ -1,12 +1,14 @@
-//! Encrypted P2P tunnel layer — Phase 16.
+//! Encrypted tunnel layer — Phase 16.
 //!
 //! Wraps any async Read+Write stream (yamux, TCP) with the Noise Protocol
 //! Framework (Noise_XX pattern) for forward-secret, authenticated encryption.
 //! The libp2p `noise` crate handles the handshake; we wrap the resulting
 //! encrypted stream for use by the transfer engine and protocol backends.
 //!
-//! In production, this is automatically provided by libp2p's transport layer
-//! for BitChat. This module exposes the building blocks for:
+//! As of 0.10.2, this module is used by ADC's encrypted client-client (C-C)
+//! connections. (It was previously also used by BitChat P2P, which was
+//! removed in 0.10.2 — see NOTICES.md.) The module exposes the building
+//! blocks for:
 //! - Manual encrypted tunnels to non-libp2p peers
 //! - End-to-end encrypted yamux substreams
 //! - Keypair generation and fingerprinting

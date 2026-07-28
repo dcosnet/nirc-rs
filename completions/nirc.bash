@@ -15,7 +15,8 @@ _nirc() {
         jump jumpback close open winlist
         set get alias unalias bind unbind eval source
         echo clear clearall save help quit newconn server
-        matrix adc dc 'dc++' revolt stoat bitchat p2p
+        matrix adc dc 'dc++' revolt stoat discord spacebar nerimity
+        url video image
     )
 
     # Matrix subcommands
@@ -27,14 +28,11 @@ _nirc() {
     # ADC subcommands
     local adc_cmds=(search users broadcast get download dl)
 
-    # Revolt subcommands
-    local revolt_cmds=(join leave members)
+    # Revolt / Discord / Stout / Spacebar / Nerimity subcommands (same shape)
+    local revolt_cmds=(join leave members servers)
 
-    # BitChat subcommands
-    local bitchat_cmds=(peers dm msg send sendfile list)
-
-    # Protocols for /connect
-    local protocols=(irc matrix adc dc 'dc++' bitchat revolt stoat)
+    # Protocols for /connect (bitchat removed in 0.10.2 — see NOTICES.md)
+    local protocols=(irc matrix adc dc 'dc++' discord stout spacebar nerimity revolt)
 
     case ${prev} in
         connect)
@@ -49,12 +47,8 @@ _nirc() {
             COMPREPLY=($(compgen -W "${adc_cmds[*]}" -- "${cur}"))
             return
             ;;
-        revolt|stoat)
+        revolt|stoat|discord|spacebar|nerimity)
             COMPREPLY=($(compgen -W "${revolt_cmds[*]}" -- "${cur}"))
-            return
-            ;;
-        bitchat|p2p)
-            COMPREPLY=($(compgen -W "${bitchat_cmds[*]}" -- "${cur}"))
             return
             ;;
         'matrix verify')
@@ -67,9 +61,6 @@ _nirc() {
         'matrix reply')
             return
             ;;
-        'bitchat dm'|'bitchat send'|'bitchat sendfile'|'p2p dm'|'p2p send')
-            return
-            ;;
     esac
 
     # Default: offer all top-level commands
@@ -79,7 +70,7 @@ _nirc() {
 
     # Also complete file paths for certain commands
     case ${words[1]} in
-        sendfile|acceptfile|source|'bitchat send'|'p2p send'|'bitchat sendfile'|'adc get'|'adc download'|'adc dl')
+        sendfile|acceptfile|source|'adc get'|'adc download'|'adc dl')
             _filedir
             return
             ;;

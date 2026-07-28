@@ -1508,6 +1508,15 @@ async fn handle_command<W: AsyncWrite + Unpin>(
             // (NOTICE must never trigger an automated reply per RFC 1459).
             // This is why `/ctcp <nick> VERSION` was silently ignored.
             let req = request.as_str();
+            // Build the local-notice label first (borrows `message`), then
+            // consume `message` into the wire line. Doing it in this order
+            // avoids the "use of moved value" that would occur if we built
+            // the line first and then tried to read `message` again for the
+            // label.
+            let label = match &message {
+                Some(msg) => format!("CTCP {req} to {target}: {msg}"),
+                None => format!("CTCP {req} to {target}"),
+            };
             let line = match message {
                 Some(msg) => format!("PRIVMSG {} :\x01{} {}\x01\r\n", target, req, msg),
                 None => format!("PRIVMSG {} :\x01{}\x01\r\n", target, req),
@@ -1517,10 +1526,6 @@ async fn handle_command<W: AsyncWrite + Unpin>(
             // Surface a local notice so the user sees the request was sent,
             // even before the reply arrives. This also makes self-targeted
             // CTCP queries (e.g. `/ctcp mynick VERSION`) visible.
-            let label = match message {
-                Some(msg) => format!("CTCP {req} to {target}: {msg}"),
-                None => format!("CTCP {req} to {target}"),
-            };
             let _ = tx.send(ChatMessage::notice(
                 ProtocolType::Irc, server, &label,
             )).await;

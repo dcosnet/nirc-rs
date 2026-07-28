@@ -6,11 +6,11 @@ A multi-protocol terminal chat client written in Rust.
 
 Design Philosophy
 
-nirc-rs is built on a single conviction: your communications deserve a client that treats the terminal as a first-class interface, not an afterthought. Every design decision — from the naim-derived 8-color palette system to the yamux-multiplexed file transfer pipeline — is deliberate. The client consolidates eight chat protocols into one unified, keyboard-driven interface with zero browser dependencies, zero Electron overhead, and zero JavaScript runtimes.
+nirc-rs is built on a single conviction: your communications deserve a client that treats the terminal as a first-class interface, not an afterthought. Every design decision — from the naim-derived 8-color palette system to the yamux-multiplexed file transfer pipeline — is deliberate. The client consolidates seven chat protocols (down from eight — BitChat was withdrawn in 0.10.2; see NOTICES.md) into one unified, keyboard-driven interface with zero browser dependencies, zero Electron overhead, and zero JavaScript runtimes.
 
 The architecture follows a layered design: protocol adapters at the bottom, an asynchronous event dispatcher in the middle, and a ratatui-based presentation layer on top. This separation means adding a new protocol requires implementing a single adapter trait — the rest of the system (tabs, logging, theming, file transfers, the menu bar) adapts automatically.
 
-**Version:** 0.9.0
+**Version:** 0.10.2
 **License:** GPL-3.0-or-later
 **Author:** Jeremy Anderson — dcos.net
 **Repository:** https://git.dcos.net/dcosnet/nirc-rs
@@ -38,16 +38,16 @@ nirc-rs implements protocol adapters as discrete, isolated modules. Each adapter
 
 | Protocol | Status | Transport | Adapter Details |
 |----------|--------|-----------|-----------------|
-| **IRC** | Production | TLS (6697) / plaintext | SASL PLAIN authentication, CTCP auto-response (VERSION), ISUPPORT capability negotiation, full operator command set (`/oper`, `/kill`, `/kline`, `/wallops`), channel mode management, `/raw` for arbitrary protocol lines |
+| **IRC** | Production | TLS (6697) / plaintext | SASL PLAIN authentication, CTCP auto-response (VERSION), ISUPPORT capability negotiation, full operator command set (`/oper`, `/kill`, `/kline`, `/wallops`), channel mode management, `/raw` for arbitrary protocol lines. 0.10.1: CTCP spec compliance (PRIVMSG not NOTICE), `/away` state tracking with 305/306, IRCv3 away-notify handler, `/who` hardening (352 hopcount/realname split + 315), `/me` & `/notice` local echo. |
 | **ADC/DC++** | Production | TLS / plaintext | HSUP→ISID→BINF handshake sequence, hub search via SCH, file transfers over yamux-multiplexed streams with in-flight SHA-256 verification, security pipeline (rate limiting, IP validation, SSRF prevention, path traversal blocking) |
 | **Matrix** | Implemented | HTTPS (matrix-sdk 0.18) | Megolm E2EE with SQLite crypto store, dedicated OS thread for non-Send crypto types, room creation/invitation/reaction/reply, SAS device verification, session persistence via token storage |
 | **Discord** | Implemented | WebSocket (wss) | Gateway event subscription, REST API integration, guild join/leave/members |
 | **Stout** | Implemented | WebSocket (wss) | Revolt-compatible fork, REST + WebSocket client |
 | **Spacebar** | Implemented | WebSocket (wss) | Revolt fork variant, independent REST + WebSocket adapter |
 | **Nerimity** | Implemented | WebSocket (wss) | Custom platform with dedicated REST + WebSocket adapter |
-| **BitChat** | Implemented | libp2p (TCP) | P2P messaging via noise protocol, mDNS peer discovery, gossipsub pub/sub, request-response file transfer |
+| ~~**BitChat**~~ | **Withdrawn in 0.10.2** | ~~libp2p (TCP)~~ | Removed pending clarity on Jack Dorsey's BitChat project and the India courts situation. See [NOTICES.md](NOTICES.md) for the full rationale. |
 
-Protocol-specific commands are namespaced under their protocol prefix (`/matrix …`, `/adc …`, `/discord …`, `/bitchat …`) so the command surface stays organized and composable regardless of how many protocols are active simultaneously.
+Protocol-specific commands are namespaced under their protocol prefix (`/matrix …`, `/adc …`, `/discord …`) so the command surface stays organized and composable regardless of how many protocols are active simultaneously.
 
 ---
 
@@ -61,7 +61,7 @@ Colors are managed through `NaimPalette`, a 15-field struct that maps directly t
 
 ### Window Management
 
-Windows are first-class objects in the tab model. Each window carries its own message buffer, input line, cursor position, command history, scroll offset, and unread counter. The `TabTier` priority system (`Unread > Conversed > Inert`) orders windows for `Ctrl-N` navigation so you always land on the most relevant unread conversation first — not the next tab in insertion order.
+Windows are first-class objects in the tab model. Each window carries its own message buffer, input line, cursor position, command history, scroll offset, and unread counter. `Ctrl-N` walks windows in **static insertion order** (as of 0.10.1 — the previous activity-tier priority system was reverted because users found the reordering non-deterministic and hard to build muscle memory around). Tabs that aren't cyclable (unjoined IRC channels, hidden server tabs) are skipped, but the relative order of the remaining tabs is preserved.
 
 The window list (`F4` to cycle through Auto/Visible/Hidden) displays protocol badges, per-window unread indicators, and highlights the active window. It occupies a fixed-width column on the right side of the chat area, overlapping rather than displacing message content — the same spatial model that made naim's window list usable on 80-column terminals.
 
@@ -296,7 +296,9 @@ nirc-rs provides a unified slash-command interface. Every command is available b
 
 **Discord / Stout / Spacebar / Nerimity:** `/<protocol> join`, `/<protocol> leave`, `/<protocol> members`, `/<protocol> servers`
 
-**BitChat:** `/bitchat peers`, `/bitchat dm`, `/bitchat send`
+**Media (0.10.1):** `/url <url>`, `/video <url>`, `/image <url>` — open URLs externally, launch video in the OS default player, or attempt inline image rendering (falls back to `/url` if the terminal doesn't support inline images).
+
+**BitChat:** *Removed in 0.10.2.* See [NOTICES.md](NOTICES.md) for the rationale.
 
 ### UI and Display
 
@@ -323,7 +325,7 @@ nirc-rs provides a unified slash-command interface. Every command is available b
 | `Left` / `Right` | Move cursor in input line |
 | `Home` / `End` | Previous / next window |
 | `Insert` | Scroll chat to bottom (release scroll lock) |
-| `Ctrl-N` | Jump to next window with unread messages |
+| `Ctrl-N` | Next window (insertion order, skips unjoined IRC channels) |
 | `Ctrl-B` | Jump back to previously active window |
 | `Ctrl-P` | Previous buffer |
 | `Ctrl-A` | Next active buffer |
@@ -370,7 +372,7 @@ auto_connect = ["libera"]       # servers to connect on startup
 # ─── Servers ────────────────────────────────────────────────────────────
 [[servers]]
 name = "libera"
-protocol = "irc"                # irc | matrix | adc | discord | stout | spacebar | nerimity | bitchat
+protocol = "irc"                # irc | matrix | adc | discord | stout | spacebar | nerimity  (bitchat removed in 0.10.2)
 address = "irc.libera.chat:6697"
 tls = true
 auto_join = ["#rust", "#nirc"]
@@ -431,16 +433,22 @@ device_name = "nirc-rs"
 # access_token = "syt_abc..."   # for session resume without password
 ```
 
-### BitChat P2P Configuration
+### BitChat P2P Configuration — REMOVED in 0.10.2
+
+BitChat server entries are no longer accepted. Any `[[servers]]` entry with
+`protocol = "bitchat"` will be silently ignored at load time. See
+[NOTICES.md](NOTICES.md) for the full rationale. If you previously had a
+BitChat entry in your config, you can leave it (it will be ignored) or
+remove it to clean up:
 
 ```toml
-[[servers]]
-name = "bitchat"
-protocol = "bitchat"
-address = "/ip4/0.0.0.0/tcp/9394"
-
-[servers.extra]
-bootstrap = "/ip4/1.2.3.4/tcp/9394/p2p/QmSomePeerId"
+# REMOVE THIS — no longer used:
+# [[servers]]
+# name = "bitchat"
+# protocol = "bitchat"
+# address = "/ip4/0.0.0.0/tcp/9394"
+# [servers.extra]
+# bootstrap = "/ip4/1.2.3.4/tcp/9394/p2p/QmSomePeerId"
 ```
 
 ---

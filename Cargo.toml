@@ -1,6 +1,6 @@
 [package]
 name = "nirc-rs"
-version = "0.10.1"
+version = "0.10.2"
 edition = "2021"
 description = "multi-protocol terminal chat client"
 license = "GPL-3.0-or-later"
@@ -8,7 +8,7 @@ authors = ["Jeremy Anderson <noreply@dcos.net>"]
 repository = "https://git.dcos.net/dcosnet/nirc-rs"
 homepage = "https://dcos.net"
 readme = "README.md"
-keywords = ["irc", "matrix", "discord", "p2p", "chat", "terminal", "tui"]
+keywords = ["irc", "matrix", "discord", "chat", "terminal", "tui"]
 categories = ["command-line-utilities", "network-programming", "cryptography"]
 
 [dependencies]
@@ -35,7 +35,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 sha2 = "0.10"
 yamux = "0.13"
 async-trait = "0.1"
-libp2p = { version = "0.54", features = ["tcp", "tokio", "noise", "yamux", "gossipsub", "mdns", "identify", "ping", "request-response", "macros"] }
+# libp2p was dropped in 0.10.2 when BitChat was removed. The Noise primitive
+# in src/engine/crypto.rs uses x25519-dalek + aes-gcm directly (not libp2p),
+# so ADC's encrypted C-C connections still work. If a future P2P protocol
+# needs libp2p again, re-add: libp2p = { version = "0.54", features = ["tcp", "tokio", "noise", "yamux", "gossipsub", "mdns", "identify", "ping", "request-response", "macros"] }
 tokio-util = { version = "0.7", features = ["io", "codec", "compat"] }
 dashmap = "6"
 toml = "0.8"

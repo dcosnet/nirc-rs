@@ -8,14 +8,15 @@
 //!
 //! Each entry is prefixed with a 1-character protocol badge followed by a
 //! space, colored by protocol (IRC=Cyan I, Matrix=Magenta M, ADC=Blue A,
-//! BitChat=Green P). This makes it visually obvious which protocol a tab
-//! belongs to when multiple protocols are connected simultaneously.
+//! Discord=White D, Stout=Yellow S, Spacebar=Red S, Nerimity=Magenta N).
+//! This makes it visually obvious which protocol a tab belongs to when
+//! multiple protocols are connected simultaneously.
 //!
 //! ```
 //! ┌ IRC
 //! ├> I #rust      ← IRC channel, waiting/unread (cyan badge)
 //! │  M matrix-room← Matrix room, current (magenta badge)
-//! └  P p2p-room   ← BitChat room, last entry (green badge)
+//! └  D discord    ← Discord channel, last entry (white badge)
 //! ```
 //!
 //! Badges are suppressed when `content_width < 8` or when `with_badges(false)`
@@ -215,7 +216,6 @@ impl Widget for WinlistWidget<'_> {
                     ProtocolType::Irc => "I",
                     ProtocolType::Matrix => "M",
                     ProtocolType::Adc => "A",
-                    ProtocolType::BitChat => "P",
                     ProtocolType::Discord => "D",
                     ProtocolType::Stout => "S",
                     ProtocolType::Spacebar => "S",
@@ -225,7 +225,6 @@ impl Widget for WinlistWidget<'_> {
                     ProtocolType::Irc => NaimColor::Cyan,
                     ProtocolType::Matrix => NaimColor::Magenta,
                     ProtocolType::Adc => NaimColor::Blue,
-                    ProtocolType::BitChat => NaimColor::Green,
                     ProtocolType::Discord => NaimColor::White,
                     ProtocolType::Stout => NaimColor::Yellow,
                     ProtocolType::Spacebar => NaimColor::Red,

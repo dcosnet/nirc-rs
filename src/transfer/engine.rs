@@ -604,7 +604,7 @@ mod tests {
 
         let (tx, _rx) = mpsc::channel(16);
         let mgr = TransferManager::new(tx);
-        let id = mgr.queue_send(ProtocolType::BitChat, "peer", &src_path).unwrap();
+        let id = mgr.queue_send(ProtocolType::Adc, "peer", &src_path).unwrap();
 
         let cancel = tokio_util::sync::CancellationToken::new();
 

@@ -96,7 +96,8 @@ fn protocol_from_tag(tag: &str) -> Option<ProtocolType> {
         "IRC" => Some(ProtocolType::Irc),
         "Mtx" => Some(ProtocolType::Matrix),
         "ADC" => Some(ProtocolType::Adc),
-        "P2P" => Some(ProtocolType::BitChat),
+        // "P2P" (BitChat) removed in 0.10.2 — old history files with this
+        // tag will be silently assigned to the Status tab.
         "Dsc" => Some(ProtocolType::Discord),
         "Sto" => Some(ProtocolType::Stout),
         "Spc" => Some(ProtocolType::Spacebar),

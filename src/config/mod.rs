@@ -30,21 +30,15 @@
 //! Matrix-specific connection parameters are pulled from the `extra` map at
 //! connect time by [`matrix_config_from_entry`].
 //!
-//! ## BitChat P2P server entries (0.5.0)
+//! ## BitChat P2P server entries — REMOVED in 0.10.2
 //!
-//! BitChat servers are configured as `[[servers]]` entries with `protocol = "bitchat"`.
-//! The `address` field is the listen multiaddr (e.g. `/ip4/0.0.0.0/tcp/9394`).
-//! Optional bootstrap node in `[servers.extra]`:
-//!
-//! ```toml
-//! [[servers]]
-//! name = "bitchat"
-//! protocol = "bitchat"
-//! address = "/ip4/0.0.0.0/tcp/9394"
-//!
-//! [servers.extra]
-//! bootstrap = "/ip4/1.2.3.4/tcp/9394/p2p/QmSomePeerId"
-//! ```
+//! BitChat server entries are no longer accepted. Any `[[servers]]` entry
+//! with `protocol = "bitchat"` will be silently ignored at load time. The
+//! module was removed pending clarity on Jack Dorsey's BitChat project and
+//! the India courts situation — see NOTICES.md for the full rationale.
+//! Existing config files do not need to be edited (the unknown protocol
+//! value is treated as a parse-time skip rather than an error), but users
+//! may remove the entries to clean up their config.
 
 use crate::core::protocol::ProtocolType;
 use crate::tui::foundation::Theme;

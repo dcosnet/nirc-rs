@@ -1,6 +1,6 @@
-# nirc-rs 0.10.1 — Status Report
+# nirc-rs 0.10.2 — Status Report
 
-**Version:** 0.10.1
+**Version:** 0.10.2
 **Release date:** 2026-07
 **Codename:** nirc-rs
 **License:** GPL-3.0-or-later
@@ -20,7 +20,48 @@
 | **Stout** | ✅ Complete | ❌ Untested | REST + WebSocket (Revolt fork) |
 | **Spacebar** | ✅ Complete | ❌ Untested | REST + WebSocket (Revolt fork) |
 | **Nerimity** | ✅ Complete | ❌ Untested | REST + WebSocket (custom platform) |
-| **BitChat** | ✅ Complete | ❌ Untested | libp2p P2P, mDNS, gossipsub, noise |
+| ~~**BitChat**~~ | ❌ **Withdrawn** | N/A | Removed in 0.10.2 — see [NOTICES.md](NOTICES.md) for the rationale (Jack Dorsey BitChat / India courts legal uncertainty) |
+
+---
+
+## What's New in 0.10.2
+
+### BitChat Protocol Module Withdrawn
+
+The BitChat protocol module (`src/protocols/bitchat.rs`) and all of its
+integrations have been removed from the codebase. The `libp2p` dependency
+in `Cargo.toml` was dropped at the same time — BitChat was the only
+consumer. The Noise primitive in `src/engine/crypto.rs` uses
+`x25519-dalek` + `aes-gcm` directly (not libp2p), so ADC's encrypted
+client-client connections are unaffected.
+
+**Why:** The BitChat project (Jack Dorsey's recently-announced P2P
+messaging protocol) is the subject of active litigation in the Indian
+courts. The legal status of the protocol specification, the reference
+implementation, and downstream reimplementations is currently unclear.
+Pending clarity, we have removed the module entirely rather than ship an
+encumbered protocol backend. See [NOTICES.md](NOTICES.md) for the full
+rationale and re-evaluation criteria.
+
+**User impact:** Existing config entries with `protocol = "bitchat"` are
+silently ignored. Old history files tagged `P2P:<name>` are silently
+reassigned to the Status tab. No data is lost; IRC / Matrix / ADC /
+Discord / Stout / Spacebar / Nerimity configs and history are unaffected.
+
+**Removed code surface:**
+- `src/protocols/bitchat.rs` (deleted)
+- `ProtocolType::BitChat` enum variant + all match arms
+- `Command::BitChatPeers`, `BitChatDm`, `BitChatSendFile` variants
+- `ProtocolCommand::BitChat(BitChatCommand)` dispatcher variant
+- `Dispatcher::connect_bitchat()` method
+- F1 menu "Connect → BitChat…" entry
+- `libp2p` Cargo dependency (only consumer was bitchat.rs)
+
+### Help text updated
+
+The `/help` output now mentions the new 0.10.1 media commands (`/url`,
+`/video`, `/image`) and explicitly notes the BitChat removal with a
+pointer to NOTICES.md.
 
 ---
 

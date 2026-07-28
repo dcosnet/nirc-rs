@@ -747,7 +747,7 @@ mod tests {
         let mut app = app_with_tabs(&[
             (ProtocolType::Irc, "#irc", false),
             (ProtocolType::Matrix, "#mtx", false),
-            (ProtocolType::BitChat, "#p2p", false),
+            (ProtocolType::Adc, "#adc", false),
             (ProtocolType::Discord, "#dsc", false),
         ]);
         // Converse in all of them so none are inert.
@@ -762,7 +762,7 @@ mod tests {
         let next = app.next_tab_by_priority(0);
         assert_eq!(next, 1, "Ctrl-N from IRC lands on Matrix (insertion order)");
         let proto = app.tab_at(next).unwrap().protocol;
-        assert!(matches!(proto, ProtocolType::Matrix | ProtocolType::BitChat | ProtocolType::Discord),
+        assert!(matches!(proto, ProtocolType::Matrix | ProtocolType::Adc | ProtocolType::Discord),
             "Ctrl-N from IRC must land on a different protocol's tab; got {:?}", proto);
     }
 

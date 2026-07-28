@@ -1,5 +1,5 @@
 Name:           nirc
-Version:        0.8.1
+Version:        0.10.2
 Release:        1%{?dist}
 Summary:        multi-protocol terminal chat client
 
@@ -13,8 +13,9 @@ BuildRequires:  pkg-config
 
 %description
 nirc-rs is a terminal-based chat client built with ratatui supporting IRC
-(with TLS, SASL, IRCv3), Matrix (with E2EE), ADC/DC++, Revolt, and BitChat
-P2P (libp2p/Gossipsub).
+(with TLS, SASL, IRCv3), Matrix (with E2EE), ADC/DC++, Discord, Stout,
+Spacebar, and Nerimity. (BitChat P2P support was removed in 0.10.2 —
+see NOTICES.md for the rationale.)
 
 %prep
 %autosetup
@@ -43,6 +44,13 @@ cargo test --release --locked
 %{_datadir}/fish/vendor_completions.d/nirc.fish
 
 %changelog
+* Wed Jul 29 2026 Jeremy Anderson <noreply@dcos.net> - 0.10.2-1
+- BitChat P2P module withdrawn (India courts legal uncertainty)
+- libp2p dependency dropped (only consumer was bitchat)
+- 0.10.1: IRC CTCP/away/who fixes, input throttle + line guard,
+  channel rotation reverted to insertion order, URL detection +
+  inline photo / external video framework, top-right bandwidth
+  monitor, line wrapping fix
 * Sat Jul 19 2025 Jeremy Anderson <noreply@dcos.net> - 0.5.0-1
 - Initial RPM packaging
 - 0.5.0: BitChat P2P (libp2p), Revolt/Stoat protocol

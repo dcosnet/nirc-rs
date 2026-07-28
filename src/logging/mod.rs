@@ -80,7 +80,6 @@ fn sanitize_server(proto: ProtocolType, server: &str) -> String {
         ProtocolType::Irc => "irc",
         ProtocolType::Matrix => "matrix",
         ProtocolType::Adc => "adc",
-        ProtocolType::BitChat => "bitchat",
         ProtocolType::Discord => "discord",
         ProtocolType::Stout => "stout",
         ProtocolType::Spacebar => "spacebar",
@@ -337,7 +336,7 @@ mod tests {
             "matrix_matrix.org"
         );
         assert_eq!(sanitize_server(ProtocolType::Adc, ""), "adc");
-        assert_eq!(sanitize_server(ProtocolType::BitChat, ""), "bitchat");
+        assert_eq!(sanitize_server(ProtocolType::Discord, ""), "discord");
     }
 
     #[test]
