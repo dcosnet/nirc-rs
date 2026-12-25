@@ -1,10 +1,11 @@
-//! Configuration file + theme system — Phase 18.
+//! Configuration file + theme system.
 //!
-//! Loads/saves configuration from `~/.nirc/config.toml`.
+//! Loads/saves configuration from `$XDG_CONFIG_HOME/nirc/config.toml`
+//! (`~/.config/nirc/config.toml`).
 //! Supports per-protocol server presets, theme definitions, and notification settings.
 //! defaults to sensible defaults if no config file exists.
 //!
-//! ## Matrix server entries (0.2.0)
+//! ## Matrix server entries
 //!
 //! Matrix servers are configured as `[[servers]]` entries with `protocol = "matrix"`.
 //! The `address` field is the homeserver URL (e.g. `https://matrix.org`).
@@ -23,22 +24,15 @@
 //! device_id = "NIRC-DEVICE-1"            # optional
 //! device_name = "nirc-rs"                # optional, defaults to "nirc-rs"
 //! access_token = "syt_abc..."            # optional, for resume without password
-//! sso = "false"                           # SSO not yet supported in 0.2.0
+//! sso = "true"                            # optional: log in in the browser instead
 //! e2ee_passphrase = "vault-passphrase"   # optional, defaults to "nirc-rs-default-passphrase"
 //! ```
 //!
 //! Matrix-specific connection parameters are pulled from the `extra` map at
 //! connect time by [`matrix_config_from_entry`].
 //!
-//! ## BitChat P2P server entries — REMOVED in 0.10.2
-//!
-//! BitChat server entries are no longer accepted. Any `[[servers]]` entry
-//! with `protocol = "bitchat"` will be silently ignored at load time. The
-//! module was removed pending clarity on Jack Dorsey's BitChat project and
-//! the India courts situation — see NOTICES.md for the full rationale.
-//! Existing config files do not need to be edited (the unknown protocol
-//! value is treated as a parse-time skip rather than an error), but users
-//! may remove the entries to clean up their config.
+//! Entries whose `protocol` this build does not know are skipped at load
+//! time, not treated as errors.
 
 use crate::core::protocol::ProtocolType;
 use crate::tui::foundation::Theme;
@@ -50,7 +44,7 @@ use std::path::PathBuf;
 use tracing::{debug, info, warn};
 
 /// Top-level nirc-rs configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NaimConfig {
     /// Global settings.
     #[serde(default)]
@@ -67,9 +61,136 @@ pub struct NaimConfig {
     /// File transfer settings.
     #[serde(default)]
     pub transfers: TransferConfig,
+    /// System security watcher (fail2ban, sshd, portsentry, nftables).
+    #[serde(default)]
+    pub security: SecurityConfig,
     /// Custom keybindings (key name → command).
     #[serde(default)]
     pub keybindings: HashMap<String, String>,
+}
+
+/// Configuration for the system-security watcher.
+///
+/// When enabled, nirc tails the configured log files and emits
+/// `MessageKind::Alert` messages for security-relevant events:
+/// fail2ban bans, sshd failed/successful logins, portsentry port-scan
+/// alerts, and nftables/iptables firewall drops.
+///
+/// All alerts are routed to a dedicated "VPS" tab (and also surfaced in
+/// the active tab via the standard Alert routing) so the user gets
+/// passive defensive awareness without leaving their IRC client.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecurityConfig {
+    /// Master switch. When false, no watchers are spawned.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Path to fail2ban.log (typically `/var/log/fail2ban.log`).
+    /// Empty string = don't watch this source.
+    #[serde(default)]
+    pub fail2ban_log: String,
+    /// Path to the auth log (typically `/var/log/auth.log` on Debian/Ubuntu,
+    /// `/var/log/secure` on RHEL/CentOS). Empty = don't watch.
+    #[serde(default)]
+    pub auth_log: String,
+    /// Path to syslog (typically `/var/log/syslog` or `/var/log/messages`).
+    /// Used for portsentry and nftables/kernel firewall drops.
+    /// Empty = don't watch.
+    #[serde(default)]
+    pub syslog_log: String,
+    /// Path to Caddy's access/error log. Caddy typically logs to journald
+    /// or a JSON access log file. Set this to the JSON log path if you
+    /// configured `log` with a file writer in your Caddyfile.
+    /// Empty = don't watch.
+    #[serde(default)]
+    pub caddy_log: String,
+    /// Path to Forgejo's log file (typically
+    /// `/var/lib/forgejo/log/forgejo.log` or
+    /// `/etc/forgejo/forgejo.log`). Empty = don't watch.
+    #[serde(default)]
+    pub forgejo_log: String,
+    /// Path to nginx access/error log. Typically
+    /// `/var/log/nginx/error.log` for errors and
+    /// `/var/log/nginx/access.log` for access logs. We watch the error
+    /// log for 5xx, SSL, and rate-limit events. Empty = don't watch.
+    #[serde(default)]
+    pub nginx_log: String,
+    /// Path to Apache error log. Typically `/var/log/apache2/error.log`
+    /// or `/var/log/httpd/error_log`. We watch for 5xx, SSL, and
+    /// mod_security events. Empty = don't watch.
+    #[serde(default)]
+    pub apache_log: String,
+    /// Path to Varnish log. Varnish logs to syslog by default; set this
+    /// to a `varnishlog` output file if you've configured one. We watch
+    /// for backend-health transitions and 5xx responses. Empty = don't watch.
+    #[serde(default)]
+    pub varnish_log: String,
+    /// Path to MariaDB/MySQL error log. Typically
+    /// `/var/log/mysql/error.log` or `/var/lib/mysql/<host>.err`.
+    /// We watch for connection errors, crashed tables, and OOM events.
+    /// Empty = don't watch.
+    #[serde(default)]
+    pub mariadb_log: String,
+    /// Path to PostgreSQL log. Typically `/var/log/postgresql/postgresql-*.log`
+    /// or `/var/lib/pgsql/data/log/postgresql-*.log`. We watch for FATAL,
+    /// PANIC, and connection-limit events. Empty = don't watch.
+    #[serde(default)]
+    pub postgres_log: String,
+    /// Path to Node.js application log. Node apps log to whatever path
+    /// the app configures (PM2 uses `~/.pm2/logs/app-out.log`). We watch
+    /// for uncaught exceptions, EADDRINUSE, and OOM events.
+    /// Empty = don't watch.
+    #[serde(default)]
+    pub nodejs_log: String,
+    /// Path to Laravel log. Typically `storage/logs/laravel.log` inside
+    /// the Laravel project root, or `/var/www/<app>/storage/logs/laravel.log`.
+    /// We watch for production errors and queue job failures.
+    /// Empty = don't watch.
+    #[serde(default)]
+    pub laravel_log: String,
+    /// Path to Bagisto log. Bagito (Laravel ecommerce) logs to
+    /// `storage/logs/laravel.log` by default, but may have separate
+    /// `bagisto.log` for ecommerce-specific events. We watch for
+    /// exceptions, cart/order failures, and payment errors.
+    /// Empty = don't watch.
+    #[serde(default)]
+    pub bagisto_log: String,
+    /// Minimum severity to alert on: "info", "warning", or "critical".
+    /// "info" = everything (including successful logins).
+    /// "warning" = failed logins, port scans (default).
+    /// "critical" = only bans and firewall drops.
+    #[serde(default = "default_security_level")]
+    pub min_level: String,
+    /// Polling interval in seconds. 5s is a good balance between
+    /// responsiveness and CPU cost. Log files are tailed by checking
+    /// file size and reading new bytes — no inotify dependency.
+    #[serde(default = "default_security_poll_interval")]
+    pub poll_interval_secs: u64,
+}
+
+fn default_security_level() -> String { "warning".into() }
+fn default_security_poll_interval() -> u64 { 5 }
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            fail2ban_log: String::new(),
+            auth_log: String::new(),
+            syslog_log: String::new(),
+            caddy_log: String::new(),
+            forgejo_log: String::new(),
+            nginx_log: String::new(),
+            apache_log: String::new(),
+            varnish_log: String::new(),
+            mariadb_log: String::new(),
+            postgres_log: String::new(),
+            nodejs_log: String::new(),
+            laravel_log: String::new(),
+            bagisto_log: String::new(),
+            min_level: default_security_level(),
+            poll_interval_secs: default_security_poll_interval(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,29 +293,34 @@ impl Default for NotifyConfigEntry {
 
 fn default_debounce() -> u64 { 2000 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TransferConfig {
-    /// Directory to save received files.
-    #[serde(default = "default_download_dir")]
+    /// Folder for received files (IRC DCC and ADC downloads); `~` is
+    /// expanded. Empty means the desktop Downloads folder, else home.
+    #[serde(default)]
     pub download_dir: String,
-    /// I/O buffer size for transfers (bytes).
-    #[serde(default = "default_buffer_size")]
-    pub buffer_size: usize,
-    /// Maximum concurrent transfers.
-    #[serde(default = "default_max_transfers")]
-    pub max_concurrent: usize,
-    /// Auto-accept files from trusted peers.
+    /// IRC nicks whose DCC offers are accepted without `/acceptfile`.
     #[serde(default)]
     pub auto_accept_from: Vec<String>,
 }
 
-impl Default for TransferConfig {
-    fn default() -> Self { Self { download_dir: default_download_dir(), buffer_size: default_buffer_size(), max_concurrent: default_max_transfers(), auto_accept_from: Vec::new() } }
-}
+impl TransferConfig {
+    /// The folder received files go to.
+    pub fn download_path(&self) -> PathBuf {
+        let dir = self.download_dir.trim();
+        let home = dirs::home_dir();
+        match (dir, dir.strip_prefix('~'), &home) {
+            ("", _, _) => dirs::download_dir().or(home).unwrap_or_else(|| PathBuf::from(".")),
+            (_, Some(rest), Some(h)) if rest.is_empty() || rest.starts_with('/') => h.join(rest.trim_start_matches('/')),
+            _ => PathBuf::from(dir),
+        }
+    }
 
-fn default_download_dir() -> String { dirs::download_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "./downloads".into()) }
-fn default_buffer_size() -> usize { 256 * 1024 }
-fn default_max_transfers() -> usize { 3 }
+    /// Whether DCC offers from `nick` are accepted automatically.
+    pub fn auto_accepts(&self, nick: &str) -> bool {
+        self.auto_accept_from.iter().any(|n| n.eq_ignore_ascii_case(nick))
+    }
+}
 
 // ─── Config loading/saving ───────────────────────────────────────────────────
 
@@ -308,12 +434,6 @@ pub fn save_config(config: &NaimConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
-impl Default for NaimConfig {
-    fn default() -> Self {
-        Self { global: GlobalConfig::default(), servers: Vec::new(), appearance: AppearanceConfig::default(), notifications: NotifyConfigEntry::default(), transfers: TransferConfig::default(), keybindings: HashMap::new() }
-    }
-}
-
 // ─── Built-in themes ─────────────────────────────────────────────────────────
 
 /// Resolve a theme name to a `Theme` struct.
@@ -415,6 +535,7 @@ fn parse_color(s: &str) -> anyhow::Result<Color> {
 /// `device_id`, `device_name` (defaults to "nirc-rs"), `access_token`, `sso`,
 /// `e2ee_passphrase`. Missing `user_id` is synthesized from the nickname and
 /// the host portion of `address` (e.g. `@nirc:matrix.org`).
+#[cfg(feature = "matrix")]
 pub fn matrix_config_from_entry(
     entry: &ServerEntry,
     nickname: &str,
@@ -468,6 +589,20 @@ pub fn matrix_config_from_entry(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn transfer_folder_and_auto_accept() {
+        let mut t = TransferConfig::default();
+        assert!(!t.download_path().as_os_str().is_empty());
+        t.download_dir = "/srv/in".into();
+        assert_eq!(t.download_path(), PathBuf::from("/srv/in"));
+        if let Some(home) = dirs::home_dir() {
+            t.download_dir = "~/in".into();
+            assert_eq!(t.download_path(), home.join("in"));
+        }
+        t.auto_accept_from = vec!["Alice".into()];
+        assert!(t.auto_accepts("alice") && !t.auto_accepts("bob"));
+    }
     use super::*;
 
     #[test]
@@ -493,8 +628,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("nirc_test_valid_{}.toml", std::process::id()));
         // Note: ProtocolType uses serde's default derive-Deserialize, which
         // expects the exact variant name (e.g. "Irc", not "irc"). The
-        // FromStr impl in command.rs handles lowercase at the command
-        // parser layer; the config file format uses the serde form.
+        // Lowercase is the documented form; "Irc" is what older versions saved.
         let toml_str = r#"
 [global]
 nickname = "testuser"
@@ -502,14 +636,20 @@ realname = "Test User"
 
 [[servers]]
 name = "libera"
-protocol = "Irc"
+protocol = "irc"
 address = "irc.libera.chat:6697"
 tls = true
+
+[[servers]]
+name = "old"
+protocol = "Irc"
+address = "irc.example.org:6697"
 "#;
         std::fs::write(&tmp, toml_str).unwrap();
         let config = load_config_from(&tmp);
         assert_eq!(config.global.nickname, "testuser");
-        assert_eq!(config.servers.len(), 1);
+        assert_eq!(config.servers.len(), 2);
+        assert!(config.servers.iter().all(|s| s.protocol == ProtocolType::Irc));
         assert_eq!(config.servers[0].name, "libera");
         assert!(config.servers[0].tls);
         let _ = std::fs::remove_file(&tmp);

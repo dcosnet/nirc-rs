@@ -47,7 +47,7 @@ impl Default for LogConfig {
     fn default() -> Self {
         let log_dir = dirs::data_dir()
             .or_else(|| dirs::home_dir().map(|h| h.join(".local").join("share")))
-            .or_else(|| dirs::home_dir())
+            .or_else(dirs::home_dir)
             .unwrap_or_else(|| PathBuf::from("."))
             .join("nirc")
             .join("logs");
@@ -78,12 +78,14 @@ fn sanitize_window(name: &str) -> String {
 fn sanitize_server(proto: ProtocolType, server: &str) -> String {
     let proto_str = match proto {
         ProtocolType::Irc => "irc",
+        #[cfg(feature = "matrix")]
         ProtocolType::Matrix => "matrix",
+        #[cfg(feature = "adc")]
         ProtocolType::Adc => "adc",
+        #[cfg(feature = "discord")]
         ProtocolType::Discord => "discord",
-        ProtocolType::Stout => "stout",
-        ProtocolType::Spacebar => "spacebar",
-        ProtocolType::Nerimity => "nerimity",
+        #[cfg(feature = "stoat")]
+        ProtocolType::Stoat => "stoat",
     };
     if server.is_empty() {
         proto_str.to_owned()
@@ -209,19 +211,6 @@ impl ChannelLogger {
         files.clear();
     }
 
-    /// Update the configuration. Closes all open file handles (they'll be
-    /// reopened on next write with the new paths).
-    ///
-    /// **Note:** because `&self` is shared, this method cannot actually swap
-    /// the stored `LogConfig` without interior mutability. It flushes cached
-    /// handles (so the next `log()` call re-opens under whatever config the
-    /// caller installs by reconstructing the logger) and otherwise exists for
-    /// API completeness. Integration code that wants to change settings should
-    /// drop and recreate the `ChannelLogger`.
-    pub fn reconfigure(&self, config: LogConfig) {
-        let _ = self.flush();
-        drop(config);
-    }
 }
 
 /// Format a `ChatMessage` as a single naim-style log line (ending with `\n`).
@@ -247,6 +236,7 @@ fn format_message_line(msg: &ChatMessage) -> String {
         MessageKind::Private => format!("<{}>", msg.sender),
         MessageKind::Error => "*** Error".to_owned(),
         MessageKind::FileTransfer { filename, .. } => format!("[FILE] {}", filename),
+        MessageKind::Alert => format!("[ALERT] {}", msg.sender),
     };
     format!("[{}] {} {}\n", ts, prefix, msg.body)
 }
@@ -572,8 +562,7 @@ mod tests {
         assert!(tmp.path().join("win.log.3").exists());
         // .1 holds v3 (just rotated), .2 holds old .1 = v2, .3 holds old .2 = v1.
         // With max_kept=3, the loop iterates n in (1..3).rev() = [2,1], so
-        // .4 is never created — the "overflow" concept in the old comment
-        // was wrong. max_kept=3 means keep at most .1, .2, .3.
+        // .4 is never created: max_kept=3 keeps at most .1, .2, .3.
         assert!(!tmp.path().join("win.log.4").exists());
     }
 

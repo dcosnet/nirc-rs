@@ -1,14 +1,12 @@
-/// Central application state — tab management, input routing, message history.
+//! Central application state — tab management, input routing, message history.
 
 use crate::core::message::{ChatMessage, MessageKind};
 use crate::core::protocol::ProtocolType;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InputMode { Normal, Command }
-
-/// Priority tier used by `App::next_tab_by_priority` to order tabs for Ctrl-N.
+#[cfg(test)]
+/// Priority tier used by `App::next_cyclable_tab` to order tabs for Ctrl-N.
 ///
 /// Mirrors original naim behaviour: a Ctrl-N press walks the open windows in
 /// priority order, mixing protocols freely, with windows that have actually
@@ -59,13 +57,10 @@ pub struct Tab {
     /// activity wins.
     last_activity: Option<Instant>,
     /// `true` when the user has actively joined this tab's target (IRC channel,
-    /// Matrix room, etc.). For IRC, this is set by:
-    ///   - the user running `/join #foo` (optimistic, in the dispatcher)
-    ///   - the IRC backend echoing our own JOIN back to us (via a Notice
-    ///     whose body starts with "You joined ")
-    /// and cleared by:
-    ///   - the user running `/part` or `/close`
-    ///   - the IRC backend reporting we were kicked or parted
+    /// Matrix room, etc.). For IRC, it is set when the user runs `/join #foo`
+    /// (optimistic, in the dispatcher) or the IRC backend echoes our own JOIN
+    /// (a Notice whose body starts with "You joined "), and cleared when the
+    /// user runs `/part` or `/close` or the backend reports a kick or part.
     ///
     /// For non-channel tabs (PMs, server tabs, services) the flag is
     /// meaningless — `is_in_winlist()` and `is_cyclable()` ignore it for
@@ -88,11 +83,39 @@ pub struct Tab {
     /// Channel and PM tabs are never hidden — closing them truly removes
     /// the tab (and for channels, sends a PART to the server).
     pub hidden: bool,
+    /// Number of unseen highlight messages (messages where our nick was
+    /// mentioned by another user). Incremented on highlight, cleared when
+    /// the user switches to this tab. Drives the Red winlist color so
+    /// the user can see at a glance which channels mentioned them.
+    highlights: usize,
+    /// `true` when the tab's scroll is frozen at a highlight message.
+    /// While frozen, new messages accumulate but the view stays locked
+    /// on the highlight line — the user must press PgDn or switch to the
+    /// tab to release the lock and catch up. Set when a highlight arrives
+    /// in a non-active tab; cleared when the user switches to the tab
+    /// or manually scrolls to the bottom.
+    highlight_locked: bool,
 }
 
 impl Tab {
+    /// Hard cap on the number of messages retained in memory per tab.
+    ///
+    /// Without a cap, long-running sessions (multi-day IRC bouncer replays,
+    /// busy channels with MOTD spam, etc.) accumulate unbounded `Vec<
+    /// ChatMessage>` growth. Each message carries two `String`s (source,
+    /// body, sender) so memory and per-frame clone cost (e.g. when the
+    /// winlist widget projects tab state) scale linearly with the buffer
+    /// length.
+    ///
+    /// 10,000 is roughly a full day of a moderately active channel (~7
+    /// msg/min average) and is well above what `ChatView` renders per
+    /// frame (`MAX_VISIBLE = 500`). Older messages still live in the
+    /// on-disk history file under `~/.nirc/history/` and can be searched
+    /// via `/grep` (or future scrollback load-on-demand).
+    pub const MAX_MESSAGES: usize = 10_000;
+
     pub fn new(id: String, title: String, protocol: ProtocolType, is_server: bool) -> Self {
-        Self { id, title, protocol, is_server, messages: Vec::new(), unread: 0, input: String::new(), input_cursor: 0, last_activity: None, joined: false, hidden: false, cmd_history: VecDeque::new(), history_pos: None, _history_saved_input: None }
+        Self { id, title, protocol, is_server, messages: Vec::new(), unread: 0, input: String::new(), input_cursor: 0, last_activity: None, joined: false, hidden: false, cmd_history: VecDeque::new(), history_pos: None, _history_saved_input: None, highlights: 0, highlight_locked: false }
     }
     pub fn push(&mut self, msg: ChatMessage) {
         if msg.kind != MessageKind::Error { self.unread += 1; }
@@ -106,6 +129,14 @@ impl Tab {
             self.last_activity = Some(Instant::now());
         }
         self.messages.push(msg);
+        // Bound memory + per-frame clone cost. Drain from the front so the
+        // most recent `MAX_MESSAGES` are always retained. `drain` on a Vec
+        // is O(n) on the *surviving* tail (it memmoves), but we only do
+        // this once per overflow — amortised cost is O(1) per push.
+        if self.messages.len() > Self::MAX_MESSAGES {
+            let excess = self.messages.len() - Self::MAX_MESSAGES;
+            self.messages.drain(0 .. excess);
+        }
     }
     /// Mark that the user typed or sent something in this tab. Used on the
     /// `InputAction::SendMessage` path so a tab the user is actively typing
@@ -120,7 +151,30 @@ impl Tab {
     }
     pub fn mark_read(&mut self) { self.unread = 0; }
     pub fn unread_count(&self) -> usize { self.unread }
-    pub fn clear(&mut self) { self.messages.clear(); self.unread = 0; self.last_activity = None; }
+    /// Number of unseen highlight messages (our nick mentioned) on this tab.
+    /// Drives the Red winlist color. Cleared by `mark_highlights_seen()`
+    /// when the user switches to this tab.
+    pub fn highlight_count(&self) -> usize { self.highlights }
+    /// Mark all highlights as seen — clears the counter and releases the
+    /// scroll lock. Called when the user switches to this tab.
+    pub fn mark_highlights_seen(&mut self) {
+        self.highlights = 0;
+        self.highlight_locked = false;
+    }
+    /// Whether this tab's scroll is frozen at a highlight message.
+    /// While true, the main loop increments `scroll_offsets[tab_idx]` on
+    /// each new message to keep the highlight visible.
+    pub fn is_highlight_locked(&self) -> bool { self.highlight_locked }
+    /// Set the scroll-lock flag. Called by the main loop when a highlight
+    /// arrives on a non-active tab.
+    pub fn set_highlight_locked(&mut self, locked: bool) { self.highlight_locked = locked; }
+    /// Record a highlight on this tab. Increments the unseen-highlight
+    /// counter. Does NOT set the scroll lock — the caller (main loop)
+    /// decides whether to lock based on whether this is the active tab.
+    pub fn record_highlight(&mut self) {
+        self.highlights += 1;
+    }
+    pub fn clear(&mut self) { self.messages.clear(); self.unread = 0; self.last_activity = None; self.highlights = 0; self.highlight_locked = false; }
     /// Return a reference to this tab's message buffer (for history persistence).
     pub fn messages(&self) -> &[ChatMessage] { &self.messages }
     /// Prepend messages (for loading scrollback from disk).
@@ -128,6 +182,7 @@ impl Tab {
     pub fn prepend_messages(&mut self, msgs: Vec<ChatMessage>) {
         self.messages.splice(0..0, msgs);
     }
+    #[cfg(test)]
     /// `true` if this tab has ever had a real conversation (inbound or
     /// outbound Text/Action/Private message).
     pub fn has_conversation(&self) -> bool { self.last_activity.is_some() }
@@ -167,6 +222,7 @@ impl Tab {
         self.is_in_winlist()
     }
 
+    #[cfg(test)]
     /// Compute the priority tier for Ctrl-N cycling. See [`TabTier`].
     pub fn ctrl_n_tier(&self) -> TabTier {
         if self.unread > 0 {
@@ -183,15 +239,45 @@ impl Tab {
 pub struct App {
     tabs: Vec<Tab>,
     active_tab: usize,
-    pub input_mode: InputMode,
-    pub should_quit: bool,
     tab_index: HashMap<String, usize>,
     pub nickname: String,
+    /// Nicks that trigger highlight detection when mentioned in a message
+    /// body. Typically contains the user's own nick (lowercased) plus any
+    /// extra highlight words configured by the user. Synced from
+    /// `AppContext::highlight_nicks` via `set_highlight_nicks()`.
+    highlight_nicks: HashSet<String>,
 }
 
 impl App {
     pub fn new(nickname: String) -> Self {
-        Self { tabs: Vec::new(), active_tab: 0, input_mode: InputMode::Normal, should_quit: false, tab_index: HashMap::new(), nickname }
+        let mut highlight_nicks = HashSet::new();
+        highlight_nicks.insert(nickname.to_lowercase());
+        Self { tabs: Vec::new(), active_tab: 0, tab_index: HashMap::new(), nickname, highlight_nicks }
+    }
+    /// Update the highlight-nick set. Called whenever the user's nickname
+    /// changes or extra highlight words are added/removed. The nicks are
+    /// matched case-insensitively (stored lowercased).
+    pub fn set_highlight_nicks(&mut self, nicks: HashSet<String>) {
+        self.highlight_nicks = nicks.into_iter().map(|n| n.to_lowercase()).collect();
+    }
+    /// Check if a message body contains any of the highlight nicks.
+    /// Word-boundary matching: "myNick" in "hey myNick!" matches, but
+    /// "myNick" in "myNickname" does not. This mirrors the logic in
+    /// `ChatView::is_highlighted` so the winlist highlight count stays in
+    /// sync with what the chat view actually renders as highlighted.
+    fn is_highlight_message(&self, msg: &ChatMessage) -> bool {
+        if msg.is_own {
+            return false;
+        }
+        let body_lower = msg.body.to_lowercase();
+        for nick in &self.highlight_nicks {
+            for segment in body_lower.split(|c: char| !c.is_alphanumeric() && c != '_') {
+                if segment == nick {
+                    return true;
+                }
+            }
+        }
+        false
     }
     pub fn ensure_tab(&mut self, protocol: ProtocolType, target: &str, title: &str, is_server: bool) -> usize {
         let key = format!("{}:{}", protocol.tag(), target);
@@ -204,6 +290,12 @@ impl App {
     }
     pub fn find_tab(&self, protocol: ProtocolType, target: &str) -> Option<usize> {
         self.tab_index.get(&format!("{}:{}", protocol.tag(), target)).copied()
+    }
+    /// Find a tab by its full key (e.g. "IRC:#foo" or "IRC:libera").
+    /// Used by the main loop to look up a tab after `route_message` may
+    /// have just created it.
+    pub fn find_tab_by_key(&self, key: &str) -> Option<usize> {
+        self.tab_index.get(key).copied()
     }
     pub fn active_tab(&self) -> &Tab { &self.tabs[self.active_tab] }
     pub fn active_tab_mut(&mut self) -> &mut Tab { &mut self.tabs[self.active_tab] }
@@ -286,9 +378,15 @@ impl App {
             // Unhide the tab we're switching to — this lets the user
             // reopen a hidden server tab via /jump or Ctrl-N.
             self.tabs[idx].hidden = false;
+            // Clear highlights + release scroll-lock on the tab we're
+            // switching TO. The user is now looking at it, so unseen
+            // highlights are "seen". The scroll lock (frozen-at-highlight)
+            // is also released — the view will follow the tail again.
+            self.tabs[idx].mark_highlights_seen();
             self.active_tab = idx;
         }
     }
+    #[cfg(test)]
     /// Mark a specific tab's unread counter as cleared, regardless of whether
     /// it's the active tab. Useful for tests and for programmatic tab
     /// management where the caller knows the user has seen the messages
@@ -299,13 +397,9 @@ impl App {
     pub fn close_tab(&mut self, idx: usize) {
         if idx >= self.tabs.len() || self.tabs.len() <= 1 { return; }
         let tab = self.tabs.remove(idx);
-        // FIX: tab.id already includes the protocol prefix (e.g. "IRC:libera"),
-        // so we must remove tab.id directly — NOT format!("{}:{}", tag, id)
-        // which would produce a double-prefixed "IRC:IRC:libera" key that
-        // doesn't exist in the map. The old code left a stale entry in
-        // tab_index, causing all subsequent find_tab/ensure_tab lookups to
-        // return wrong indices → out-of-bounds panic when the index exceeded
-        // tabs.len() after further closes.
+        // tab.id already carries the protocol prefix ("IRC:libera"); a
+        // re-prefixed key would miss, leave a stale index and later make
+        // find_tab/ensure_tab return out-of-range positions.
         self.tab_index.remove(&tab.id);
         // Rebuild tab_index for the remaining tabs (their indices shifted).
         // Use tab.id directly — same fix as above.
@@ -322,12 +416,6 @@ impl App {
     pub fn hide_tab(&mut self, idx: usize) {
         if let Some(tab) = self.tabs.get_mut(idx) {
             tab.hidden = true;
-        }
-    }
-    /// Unhide a tab (e.g. when the user switches to it via /jump).
-    pub fn unhide_tab(&mut self, idx: usize) {
-        if let Some(tab) = self.tabs.get_mut(idx) {
-            tab.hidden = false;
         }
     }
     /// "Close" a tab according to its type:
@@ -377,31 +465,47 @@ impl App {
         // All tabs are hidden — leave the user on the current (hidden) tab.
         // This is a degenerate state that shouldn't normally happen.
     }
-    /// Mark the tab identified by `(protocol, target)` as joined.
-    ///
-    /// Called from:
-    ///   - the dispatcher when the user runs `/join #foo` (optimistic)
-    ///   - `route_message` when the IRC backend echoes our own JOIN back to
-    ///     us (detected via `body.starts_with("You joined ")`)
-    ///
-    /// Silently no-ops if no such tab exists yet — the tab may be created
-    /// later by the inbound JOIN notice, at which point the self-join
-    /// detection in `route_message` will set the flag.
-    pub fn mark_tab_joined(&mut self, protocol: ProtocolType, target: &str) {
-        if let Some(idx) = self.find_tab(protocol, target) {
-            self.tabs[idx].mark_joined();
-        }
-    }
-    /// Mark the tab identified by `(protocol, target)` as parted.
-    ///
-    /// Called from `route_message` when the IRC backend reports we left or
-    /// were kicked from a channel.
-    pub fn mark_tab_parted(&mut self, protocol: ProtocolType, target: &str) {
-        if let Some(idx) = self.find_tab(protocol, target) {
-            self.tabs[idx].mark_parted();
-        }
-    }
     pub fn route_message(&mut self, msg: ChatMessage) {
+        // Alert messages (CTCP scan, whois notification, etc.) get special
+        // routing: they go to the ACTIVE tab so the user always sees them
+        // where they're looking, regardless of which channel/server the
+        // alert originated from. We also log a copy to the source's own
+        // tab (network tab for whois, PM tab for CTCP) for reference.
+        if msg.kind == MessageKind::Alert {
+            // First, log to the source tab (the network/server tab or the
+            // PM tab where the probe originated). This gives the user a
+            // persistent record they can scroll back to.
+            let source = msg.source.clone();
+            let title = if source.starts_with('#') || source.starts_with('!') {
+                source.clone()
+            } else {
+                format!("{} ({})", source, msg.protocol.label())
+            };
+            let _ = self.ensure_tab(msg.protocol, &source, &title, false);
+            // Find the active tab and push the alert there too. We clone
+            // the message so both tabs get their own copy — the active-tab
+            // copy is what the user sees highlighted, the source-tab copy
+            // is the persistent log.
+            let active_idx = self.active_tab;
+            let mut alert_for_active = msg.clone();
+            // Mark the active-tab copy with a distinct prefix so the
+            // renderer can style it differently if desired. We prepend
+            // a bell character that the chat_view renderer recognizes as
+            // "this is a live alert, not a logged copy".
+            alert_for_active.body = format!("\u{26a0} {}", alert_for_active.body);
+            if let Some(tab) = self.tabs.get_mut(active_idx) {
+                tab.push(alert_for_active);
+            }
+            // Now push the original to the source tab.
+            let source_key = format!("{}:{}", msg.protocol.tag(), msg.source);
+            if let Some(&idx) = self.tab_index.get(&source_key) {
+                if let Some(tab) = self.tabs.get_mut(idx) {
+                    tab.push(msg);
+                }
+            }
+            return;
+        }
+
         let source = if msg.kind == MessageKind::Private || msg.kind == MessageKind::Error {
             if msg.is_own { msg.source.clone() } else { msg.sender.clone() }
         } else { msg.source.clone() };
@@ -423,7 +527,23 @@ impl App {
                 self.tabs[idx].mark_parted();
             }
         }
+        // Highlight detection: if this message mentions our nick (or any
+        // configured highlight word) and isn't from ourselves, record a
+        // highlight on the tab. If this ISN'T the active tab, also set the
+        // scroll-lock flag so the main loop freezes the view at the
+        // highlight line. The main loop reads `is_highlight_locked()` after
+        // `route_message` returns and adjusts `scroll_offsets` accordingly.
+        let is_highlight = self.is_highlight_message(&msg);
         self.tabs[idx].push(msg);
+        if is_highlight {
+            self.tabs[idx].record_highlight();
+            // Only lock scroll if this isn't the active tab — if the user
+            // is already looking at this channel, there's no need to freeze
+            // the view; they'll see the highlight in real time.
+            if idx != self.active_tab {
+                self.tabs[idx].set_highlight_locked(true);
+            }
+        }
     }
     pub fn insert_char(&mut self, c: char) {
         let tab = self.active_tab_mut();
@@ -505,26 +625,16 @@ impl App {
         true
     }
 
-    /// Pick the next tab for a Ctrl-N press, walking the open tabs in static
-    /// **insertion order** — the simplest, most predictable cycle.
-    ///
-    /// The previous implementation ranked tabs into priority tiers (Unread /
-    /// Conversed / Inert) sorted by recent activity. While that matched naim
-    /// semantics on paper, in practice the activity-based reordering made
-    /// Ctrl-N feel non-deterministic: the same keypress could land on a
-    /// different tab each time depending on which channel received a message
-    /// most recently. Users reported being unable to build muscle memory for
-    /// "Ctrl-N three times gets me to #sourcemage".
-    ///
-    /// The new behaviour is a plain round-robin through the tab list in the
-    /// order tabs were created. Tabs that fail `is_cyclable()` (unjoined IRC
+    /// Pick the next tab for a Ctrl-N press: a round-robin through the tab
+    /// list in the order tabs were created, so the same number of presses
+    /// always lands on the same tab (activity never reorders the cycle). Tabs that fail `is_cyclable()` (unjoined IRC
     /// channels, hidden server tabs) are skipped, but the relative order of
     /// the remaining tabs is preserved.
     ///
     /// Returns the original `from_idx` unchanged if there is only one
     /// cyclable tab (or zero), so Ctrl-N is a no-op rather than a confusing
     /// self-jump.
-    pub fn next_tab_by_priority(&self, from_idx: usize) -> usize {
+    pub fn next_cyclable_tab(&self, from_idx: usize) -> usize {
         let count = self.tabs.len();
         if count <= 1 {
             return from_idx;
@@ -546,7 +656,7 @@ impl App {
     }
 
     /// Previous tab in static insertion order (Ctrl-P). Same simple
-    /// round-robin as `next_tab_by_priority`, but cycles backwards.
+    /// round-robin as `next_cyclable_tab`, but cycles backwards.
     pub fn prev_tab_by_priority(&self, from_idx: usize) -> usize {
         let count = self.tabs.len();
         if count <= 1 {
@@ -633,19 +743,19 @@ mod tests {
     }
 
     #[test]
-    fn next_tab_by_priority_single_tab_is_noop() {
+    fn next_cyclable_tab_single_tab_is_noop() {
         let app = app_with_tabs(&[(ProtocolType::Irc, "Status", true)]);
-        assert_eq!(app.next_tab_by_priority(0), 0);
+        assert_eq!(app.next_cyclable_tab(0), 0);
     }
 
     #[test]
-    fn next_tab_by_priority_empty_is_noop() {
+    fn next_cyclable_tab_empty_is_noop() {
         let app = App::new("tester".into());
-        assert_eq!(app.next_tab_by_priority(0), 0);
+        assert_eq!(app.next_cyclable_tab(0), 0);
     }
 
     #[test]
-    fn next_tab_by_priority_two_inert_tabs_cycles_in_insertion_order() {
+    fn next_cyclable_tab_two_inert_tabs_cycles_in_insertion_order() {
         // Both tabs are inert (no conversation). They tie on tier AND
         // last_activity, so the cycle defaults to insertion order:
         // 0 → 1 → 0 → 1 ...
@@ -653,12 +763,12 @@ mod tests {
             (ProtocolType::Irc, "Status", true),
             (ProtocolType::Irc, "#freshjoin", false),
         ]);
-        assert_eq!(app.next_tab_by_priority(0), 1);
-        assert_eq!(app.next_tab_by_priority(1), 0);
+        assert_eq!(app.next_cyclable_tab(0), 1);
+        assert_eq!(app.next_cyclable_tab(1), 0);
     }
 
     #[test]
-    fn next_tab_by_priority_conversed_ranked_above_inert() {
+    fn next_cyclable_tab_conversed_ranked_above_inert() {
         // After the revert to static insertion-order cycling, this test now
         // documents the new behaviour: Ctrl-N walks tabs in the order they
         // were created, regardless of conversation state. From the ADC tab
@@ -676,18 +786,17 @@ mod tests {
         push_text(&mut app, 1, "alice", "hello from matrix");
 
         // From ADC (idx 2), Ctrl-N wraps to idx 0 (IRC status).
-        assert_eq!(app.next_tab_by_priority(2), 0,
+        assert_eq!(app.next_cyclable_tab(2), 0,
             "Ctrl-N now uses insertion order: from ADC, next is IRC status");
         // From IRC status (idx 0), Ctrl-N goes to Matrix (idx 1).
-        assert_eq!(app.next_tab_by_priority(0), 1);
+        assert_eq!(app.next_cyclable_tab(0), 1);
         // From Matrix (idx 1), Ctrl-N goes to ADC (idx 2).
-        assert_eq!(app.next_tab_by_priority(1), 2);
+        assert_eq!(app.next_cyclable_tab(1), 2);
     }
 
     #[test]
-    fn next_tab_by_priority_unread_beats_conversed() {
-        // After the revert to insertion-order cycling, the unread/conversed
-        // distinction no longer affects Ctrl-N ordering. From #a (idx 0),
+    fn next_cyclable_tab_unread_beats_conversed() {
+        // Unread state does not affect Ctrl-N ordering. From #a (idx 0),
         // Ctrl-N goes to #b (idx 1) — the next tab in insertion order —
         // even though #c has the unread message.
         //
@@ -709,13 +818,13 @@ mod tests {
         // #c still has unread=1.
 
         // Insertion-order cycle: 0 → 1 → 2 → 0.
-        assert_eq!(app.next_tab_by_priority(0), 1);
-        assert_eq!(app.next_tab_by_priority(1), 2);
-        assert_eq!(app.next_tab_by_priority(2), 0);
+        assert_eq!(app.next_cyclable_tab(0), 1);
+        assert_eq!(app.next_cyclable_tab(1), 2);
+        assert_eq!(app.next_cyclable_tab(2), 0);
     }
 
     #[test]
-    fn next_tab_by_priority_wraps_around() {
+    fn next_cyclable_tab_wraps_around() {
         // All conversed, all read. Cycle should wrap cleanly in insertion order.
         let mut app = app_with_tabs(&[
             (ProtocolType::Irc, "#x", false),
@@ -731,9 +840,9 @@ mod tests {
         app.mark_tab_read(2);
 
         // Insertion order: 0 → 1 → 2 → 0 (wraps).
-        assert_eq!(app.next_tab_by_priority(0), 1);
-        assert_eq!(app.next_tab_by_priority(1), 2);
-        assert_eq!(app.next_tab_by_priority(2), 0);
+        assert_eq!(app.next_cyclable_tab(0), 1);
+        assert_eq!(app.next_cyclable_tab(1), 2);
+        assert_eq!(app.next_cyclable_tab(2), 0);
         // Reverse direction (Ctrl-P) wraps the other way.
         assert_eq!(app.prev_tab_by_priority(0), 2);
         assert_eq!(app.prev_tab_by_priority(1), 0);
@@ -741,7 +850,7 @@ mod tests {
     }
 
     #[test]
-    fn next_tab_by_priority_mixes_protocols_freely() {
+    fn next_cyclable_tab_mixes_protocols_freely() {
         // Smoke test: from an IRC tab, Ctrl-N happily lands on a tab from a
         // different protocol. No protocol filtering.
         let mut app = app_with_tabs(&[
@@ -759,7 +868,7 @@ mod tests {
         for i in 0..4 { app.mark_tab_read(i); }
 
         // Insertion order: from idx 0 (IRC), next is idx 1 (Matrix).
-        let next = app.next_tab_by_priority(0);
+        let next = app.next_cyclable_tab(0);
         assert_eq!(next, 1, "Ctrl-N from IRC lands on Matrix (insertion order)");
         let proto = app.tab_at(next).unwrap().protocol;
         assert!(matches!(proto, ProtocolType::Matrix | ProtocolType::Adc | ProtocolType::Discord),
@@ -896,7 +1005,7 @@ mod tests {
         // From #unjoined-a (idx 0), Ctrl-N should skip #unjoined-b (idx 1)
         // and land on #matrix-room (idx 2) — the only cyclable tab besides
         // the current one.
-        let next = app.next_tab_by_priority(0);
+        let next = app.next_cyclable_tab(0);
         assert_eq!(next, 2, "Ctrl-N must skip unjoined IRC channels, got tab {}", next);
     }
 
@@ -914,7 +1023,7 @@ mod tests {
 
         // From #joined-a (idx 0), Ctrl-N should advance to one of the
         // other cyclable tabs (not return 0).
-        let next = app.next_tab_by_priority(0);
+        let next = app.next_cyclable_tab(0);
         assert_ne!(next, 0, "Ctrl-N must advance from #joined-a");
         assert!(next == b || next == m, "Ctrl-N must land on a joined or non-IRC tab, got {}", next);
     }
@@ -943,5 +1052,203 @@ mod tests {
         app.route_message(msg);
         assert!(!app.tab_at(0).unwrap().joined, "tab must be marked parted after self-part notice");
         assert!(!app.tab_at(0).unwrap().is_in_winlist(), "parted tab must be hidden from winlist");
+    }
+
+    /// `Tab::push` must enforce the `MAX_MESSAGES` cap. Without it, long-
+    /// running sessions accumulate unbounded message history (each message
+    /// holds two `String`s), which slows the per-frame winlist projection
+    /// and inflates memory. The cap drains from the front so the most
+    /// recent `MAX_MESSAGES` are always retained.
+    #[test]
+    fn tab_push_enforces_message_cap() {
+        let mut tab = Tab::new("IRC:#test".into(), "#test".into(), ProtocolType::Irc, false);
+        // Push 2× the cap; only the last MAX_MESSAGES should remain, in
+        // chronological order.
+        let cap = Tab::MAX_MESSAGES;
+        for i in 0 .. (cap * 2) {
+            tab.push(ChatMessage::text(
+                ProtocolType::Irc, "#test", "alice",
+                &format!("msg {i}"), false,
+            ));
+        }
+        assert_eq!(tab.messages().len(), cap);
+        // First retained message should be the (cap)-th one we pushed.
+        assert_eq!(tab.messages().first().map(|m| m.body.as_str()), Some("msg 10000"));
+        // Last retained message should be the final one.
+        assert_eq!(tab.messages().last().map(|m| m.body.as_str()), Some("msg 19999"));
+    }
+
+    /// Just under the cap: no drain should occur.
+    #[test]
+    fn tab_push_keeps_all_below_cap() {
+        let mut tab = Tab::new("IRC:#test".into(), "#test".into(), ProtocolType::Irc, false);
+        for i in 0 .. Tab::MAX_MESSAGES {
+            tab.push(ChatMessage::text(ProtocolType::Irc, "#test", "alice", &format!("m{i}"), false));
+        }
+        assert_eq!(tab.messages().len(), Tab::MAX_MESSAGES);
+        assert_eq!(tab.messages().first().map(|m| m.body.as_str()), Some("m0"));
+    }
+
+    /// Alert messages (CTCP scan, whois notification) must route to the
+    /// ACTIVE tab so the user sees them regardless of which channel
+    /// they're looking at. They also get logged to the source tab for
+    /// reference.
+    #[test]
+    fn alert_routes_to_active_tab_and_source_tab() {
+        let mut app = app_with_tabs(&[
+            (ProtocolType::Irc, "#foo", false),
+            (ProtocolType::Irc, "#bar", false),
+        ]);
+        // User is on #foo (active tab = 0).
+        assert_eq!(app.active_tab_index(), 0);
+
+        // An alert arrives from the network tab (source = "libera").
+        let alert = ChatMessage::alert(
+            ProtocolType::Irc, "libera", "scanner",
+            "CTCP VERSION from scanner",
+        );
+        app.route_message(alert);
+
+        // The active tab (#foo) must have the alert, prefixed with ⚠.
+        let foo = app.tab_at(0).unwrap();
+        let alert_msg = foo.messages().last().expect("active tab must have the alert");
+        assert_eq!(alert_msg.kind, MessageKind::Alert);
+        assert!(alert_msg.body.starts_with("\u{26a0}"), "active-tab copy must have ⚠ prefix");
+        assert!(alert_msg.body.contains("CTCP VERSION from scanner"));
+
+        // The source tab (libera) must also have a copy, without the ⚠ prefix.
+        let libera_idx = app.find_tab(ProtocolType::Irc, "libera")
+            .expect("source tab must be created");
+        let libera = app.tab_at(libera_idx).unwrap();
+        let logged = libera.messages().last().expect("source tab must have the log copy");
+        assert_eq!(logged.kind, MessageKind::Alert);
+        assert!(!logged.body.starts_with("\u{26a0}"), "source-tab copy must NOT have ⚠ prefix");
+        assert!(logged.body.contains("CTCP VERSION from scanner"));
+    }
+
+    /// Alert routing must follow the active tab as the user switches.
+    #[test]
+    fn alert_follows_active_tab_switch() {
+        let mut app = app_with_tabs(&[
+            (ProtocolType::Irc, "#foo", false),
+            (ProtocolType::Irc, "#bar", false),
+        ]);
+        // Switch to #bar (index 1).
+        app.switch_tab(1);
+        assert_eq!(app.active_tab_index(), 1);
+
+        let alert = ChatMessage::alert(
+            ProtocolType::Irc, "libera", "scanner",
+            "WHOIS notification",
+        );
+        app.route_message(alert);
+
+        // #bar (active) must have the ⚠-prefixed copy.
+        let bar = app.tab_at(1).unwrap();
+        assert!(bar.messages().last().unwrap().body.starts_with("\u{26a0}"));
+        // #foo must NOT have the alert.
+        let foo = app.tab_at(0).unwrap();
+        assert!(foo.messages().is_empty(), "non-active tab must not receive the alert");
+    }
+
+    // === Highlight detection tests ===
+
+    /// A message mentioning our nick in a non-active tab should:
+    /// 1. Increment that tab's highlight counter.
+    /// 2. Set the highlight scroll-lock flag.
+    #[test]
+    fn highlight_detected_on_non_active_tab() {
+        let mut app = app_with_tabs(&[
+            (ProtocolType::Irc, "#foo", false),
+            (ProtocolType::Irc, "#bar", false),
+        ]);
+        app.set_highlight_nicks(std::collections::HashSet::from(["alice".to_string()]));
+        // User is on #foo (index 0). Someone mentions "alice" in #bar.
+        let msg = ChatMessage::text(ProtocolType::Irc, "#bar", "bob", "hey alice check this out", false);
+        app.route_message(msg);
+        // #bar (index 1) should have 1 highlight and be scroll-locked.
+        let bar = app.tab_at(1).unwrap();
+        assert_eq!(bar.highlight_count(), 1, "highlight should be counted");
+        assert!(bar.is_highlight_locked(), "non-active tab with highlight should be scroll-locked");
+    }
+
+    /// A highlight on the ACTIVE tab should NOT set the scroll-lock —
+    /// the user is already looking at it, so no need to freeze the view.
+    #[test]
+    fn highlight_on_active_tab_does_not_lock() {
+        let mut app = app_with_tabs(&[(ProtocolType::Irc, "#foo", false)]);
+        app.set_highlight_nicks(std::collections::HashSet::from(["alice".to_string()]));
+        // User is on #foo (index 0). Someone mentions "alice" there.
+        let msg = ChatMessage::text(ProtocolType::Irc, "#foo", "bob", "hey alice", false);
+        app.route_message(msg);
+        let foo = app.tab_at(0).unwrap();
+        assert_eq!(foo.highlight_count(), 1, "highlight should be counted");
+        assert!(!foo.is_highlight_locked(), "active tab should NOT be scroll-locked");
+    }
+
+    /// Switching to a tab with highlights clears the counter and lock.
+    #[test]
+    fn switching_to_highlighted_tab_clears_it() {
+        let mut app = app_with_tabs(&[
+            (ProtocolType::Irc, "#foo", false),
+            (ProtocolType::Irc, "#bar", false),
+        ]);
+        app.set_highlight_nicks(std::collections::HashSet::from(["alice".to_string()]));
+        // Mention "alice" in #bar while user is on #foo.
+        let msg = ChatMessage::text(ProtocolType::Irc, "#bar", "bob", "hey alice", false);
+        app.route_message(msg);
+        assert_eq!(app.tab_at(1).unwrap().highlight_count(), 1);
+        assert!(app.tab_at(1).unwrap().is_highlight_locked());
+        // Switch to #bar — clears highlight + lock.
+        app.switch_tab(1);
+        assert_eq!(app.tab_at(1).unwrap().highlight_count(), 0, "highlight should be cleared");
+        assert!(!app.tab_at(1).unwrap().is_highlight_locked(), "lock should be released");
+    }
+
+    /// Our own messages should never trigger a highlight, even if they
+    /// contain our nick (e.g. "alice: yeah I agree").
+    #[test]
+    fn own_messages_never_highlight() {
+        let mut app = app_with_tabs(&[(ProtocolType::Irc, "#foo", false)]);
+        app.set_highlight_nicks(std::collections::HashSet::from(["alice".to_string()]));
+        // We send a message that contains our own nick.
+        let msg = ChatMessage::text(ProtocolType::Irc, "#foo", "alice", "alice: yeah I agree", true);
+        app.route_message(msg);
+        assert_eq!(app.tab_at(0).unwrap().highlight_count(), 0, "own message must not highlight");
+    }
+
+    /// Highlight detection is case-insensitive: "Alice" matches nick "alice".
+    #[test]
+    fn highlight_case_insensitive() {
+        let mut app = app_with_tabs(&[(ProtocolType::Irc, "#foo", false)]);
+        app.set_highlight_nicks(std::collections::HashSet::from(["alice".to_string()]));
+        let msg = ChatMessage::text(ProtocolType::Irc, "#foo", "bob", "hey ALICE wake up", false);
+        app.route_message(msg);
+        assert_eq!(app.tab_at(0).unwrap().highlight_count(), 1);
+    }
+
+    /// Highlight uses word-boundary matching: "alice" in "alibaba" does NOT match.
+    #[test]
+    fn highlight_word_boundary() {
+        let mut app = app_with_tabs(&[(ProtocolType::Irc, "#foo", false)]);
+        app.set_highlight_nicks(std::collections::HashSet::from(["alice".to_string()]));
+        let msg = ChatMessage::text(ProtocolType::Irc, "#foo", "bob", "check out alibaba.com", false);
+        app.route_message(msg);
+        assert_eq!(app.tab_at(0).unwrap().highlight_count(), 0, "substring match must not highlight");
+    }
+
+    /// Multiple highlights on the same tab increment the counter.
+    #[test]
+    fn multiple_highlights_increment() {
+        let mut app = app_with_tabs(&[
+            (ProtocolType::Irc, "#foo", false),
+            (ProtocolType::Irc, "#bar", false),
+        ]);
+        app.set_highlight_nicks(std::collections::HashSet::from(["alice".to_string()]));
+        for _ in 0..3 {
+            let msg = ChatMessage::text(ProtocolType::Irc, "#bar", "bob", "hey alice", false);
+            app.route_message(msg);
+        }
+        assert_eq!(app.tab_at(1).unwrap().highlight_count(), 3);
     }
 }

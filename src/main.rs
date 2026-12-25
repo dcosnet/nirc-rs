@@ -12,9 +12,10 @@
 mod config;
 mod core;
 mod engine;
-mod logging;  // 0.1.2: per-channel naim-format logger (C3)
+mod logging;  // per-channel naim-format logger
 mod plugins;
 mod protocols;
+mod system;   // system-security watcher (fail2ban/sshd/nftables)
 mod transfer;
 mod tui;
 
@@ -22,7 +23,7 @@ use crate::config::{load_config, config_mtime};
 use crate::core::history;
 use crate::core::app::App;
 use crate::core::command::{parse_command, Command};
-use crate::core::message::ChatMessage;
+use crate::core::message::{ChatMessage, MessageKind};
 use crate::core::protocol::ProtocolType;
 use crate::core::vars::VarStore;
 use crate::engine::dispatcher::{Dispatcher, DispatcherEvent};
@@ -32,14 +33,13 @@ use crate::plugins::{HookEvent, HookResult, PluginManager};
 use crate::tui::chat_view::ChatView;
 use crate::tui::console::{ConsoleAnim, ConsoleBuffer, ConsoleLayer, ConsoleOverlay};
 use crate::tui::foundation::{NaimPalette, Theme, Tui, TuiEvent, poll_event};
-use crate::tui::input_bar::{compile_keybindings, handle_input_key, render_input_bar, render_status_bar, render_top_status_bar, truncate_to_width, InputAction};
+use crate::tui::input_bar::{compile_keybindings, handle_input_key, parse_key_binding, render_input_bar, render_status_bar, render_top_status_bar, truncate_to_width, InputAction, TopBarInfo};
 use crate::tui::menubar::{MenuBarState, render_menubar};
 #[allow(unused_imports)]
-use crate::tui::transfer_widget::TransferListWidget;
-use crate::tui::winlist::WinlistWidget;
+use crate::tui::winlist::{WinlistEntry, WinlistWidget};
 use crate::transfer::TransferManager;
 use ratatui::prelude::*;
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use std::io::Write as _;
@@ -53,6 +53,10 @@ enum WinlistVis { Auto, Visible, Hidden }
 /// Application context shared across subsystems.
 struct AppContext {
     app: App,
+    /// Clear the terminal before the next frame (menu: Redraw Screen).
+    force_redraw: bool,
+    /// The identity vault while unlocked (`/vault unlock` … `/vault lock`).
+    vault: Option<crate::engine::Vault>,
     palette: NaimPalette,
     theme: Theme,
     config: config::NaimConfig,
@@ -63,9 +67,7 @@ struct AppContext {
     /// won't auto-scroll the view until user releases (PgDn to bottom).
     scroll_offsets: std::collections::HashMap<usize, usize>,
     highlight_nicks: HashSet<String>,
-    notification_queue: VecDeque<String>,
-    show_transfers: bool,
-    /// Quake-style console animation state (replaces the old bool).
+    /// Quake-style console animation state.
     console_anim: ConsoleAnim,
     /// Console scroll offset (lines from the bottom of the ring buffer).
     console_scroll: usize,
@@ -104,6 +106,57 @@ struct AppContext {
     /// Caps per-send line count and applies a sliding-window rate limit.
     /// See `core::throttle` for config and rationale.
     input_throttle: crate::core::throttle::InputThrottle,
+    /// Cached local IP string for the footer, refreshed every 60 s by the
+    /// config-watcher task. `local_ip_str()` costs five syscalls, too many
+    /// to repeat on every frame for a value that rarely changes.
+    cached_local_ip: String,
+    /// When the cached local IP was last refreshed.
+    cached_local_ip_at: std::time::Instant,
+    /// Live session connection state, tracked so `/save` can persist it.
+    ///
+    /// Maps `(protocol, network_name) → (address, joined_channels)`.
+    /// Populated from three sources:
+    ///   - `DispatcherEvent::ProtocolConnected { protocol, server }` adds
+    ///     the server key (address is pulled from the matching `ServerEntry`
+    ///     if present, else from the server name itself).
+    ///   - IRC "You joined #foo" notices (detected in `route_message` via
+    ///     body-prefix matching) add `#foo` to the corresponding server's
+    ///     channel list. We attribute the channel to the *most recently
+    ///     connected* IRC server — this is correct for the common
+    ///     single-IRC-server case and degrades gracefully for multi-server
+    ///     (the channel still gets saved, just under the first server).
+    ///   - IRC "You left #foo" / "You were kicked" notices remove the
+    ///     channel from the server's list.
+    ///   - `DispatcherEvent::ProtocolDisconnected` removes the server entry.
+    ///
+    /// This is the data `/save` consults to write `auto_connect` and
+    /// `auto_join` back to disk — without it, `/save` only persisted the
+    /// startup config and interactive `/connect` + `/join` work was lost
+    /// on restart.
+    session_state: std::collections::HashMap<(ProtocolType, String), SessionServerState>,
+}
+
+/// Live per-server session state, used to sync `/save` with what's
+/// actually connected. Kept in `AppContext::session_state`.
+#[derive(Debug, Clone, Default)]
+struct SessionServerState {
+    /// The address we connected to (host:port or URL). May be empty if we
+    /// never resolved a `ServerEntry` for this connection (e.g. ad-hoc
+    /// `/connect irc.libera.chat` without a config entry).
+    address: String,
+    /// Whether TLS is in use. Best-effort — defaults to `true` for port
+    /// 6697, `false` otherwise, mirroring the dispatcher's heuristic.
+    tls: bool,
+    /// Channels the user has actively joined on this server. Populated from
+    /// IRC "You joined" notices and depopulated from "You left" / kick
+    /// notices. Order is insertion order (first-joined first), which matches
+    /// how the user expects the `auto_join` list to read in the config file.
+    joined_channels: Vec<String>,
+    /// Other protocol-specific settings that should round-trip through
+    /// `/save`. Currently unused for IRC; reserved for Matrix/Discord
+    /// token persistence (which already goes through separate JSON files
+    /// but could be consolidated here in the future).
+    extra: std::collections::HashMap<String, String>,
 }
 
 /// Load persisted Matrix tokens from `~/.nirc/matrix_tokens.json`.
@@ -164,7 +217,11 @@ fn save_discord_tokens(tokens: &std::collections::HashMap<String, (Option<String
     }
     match serde_json::to_string(tokens) {
         Ok(json) => {
-            if let Err(e) = std::fs::write(&path, &json) {
+            // SECURITY: write with 0600 permissions (owner-only read/write)
+            // because the file contains session tokens that grant account
+            // access. The default std::fs::write uses 0644 which is
+            // world-readable on multi-user systems.
+            if let Err(e) = write_secret_file(&path, json.as_bytes()) {
                 warn!("Failed to write {}: {}", path.display(), e);
             }
         }
@@ -182,12 +239,56 @@ fn save_matrix_tokens(tokens: &std::collections::HashMap<String, (String, String
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("matrix_tokens.json");
     match serde_json::to_string_pretty(tokens) {
-        Ok(data) => match std::fs::write(&path, &data) {
-            Ok(()) => debug!(path = %path.display(), "Saved Matrix tokens to disk"),
-            Err(e) => warn!(path = %path.display(), %e, "Failed to write matrix_tokens.json"),
-        },
+        Ok(data) => {
+            // SECURITY: write with 0600 permissions (owner-only read/write)
+            // because the file contains Matrix access tokens that grant
+            // full account access. The default std::fs::write uses 0644.
+            if let Err(e) = write_secret_file(&path, data.as_bytes()) {
+                warn!(path = %path.display(), %e, "Failed to write matrix_tokens.json");
+            } else {
+                debug!(path = %path.display(), "Saved Matrix tokens to disk");
+            }
+        }
         Err(e) => warn!(%e, "Failed to serialize Matrix tokens"),
     }
+}
+
+/// Write a file containing secrets with restrictive permissions (0600).
+/// On Unix, this creates the file owner-only-readable. On non-Unix, it
+/// falls back to a plain write (permissions are managed differently).
+/// We use a temp-file + rename pattern for atomicity, matching the
+/// config-save approach.
+fn write_secret_file(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Write directly with 0600 mode. If the file already exists with
+        // wider permissions, we need to explicitly restrict it after
+        // writing — OpenOptions::mode only applies to newly-created files.
+        let tmp = path.with_extension("tmp");
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(data)?;
+            f.flush()?;
+        }
+        // Rename atomically replaces the target.
+        std::fs::rename(&tmp, path)?;
+        // Also explicitly set permissions on the final path in case it
+        // already existed with wider perms (rename preserves the target's
+        // existing permissions on some platforms).
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, data)?;
+    }
+    Ok(())
 }
 
 #[tokio::main]
@@ -207,14 +308,13 @@ async fn main() -> anyhow::Result<()> {
 
     let log_level = &config.global.log_level;
     let env_filter = EnvFilter::new(log_level).add_directive("nirc_rs=debug".parse()?);
-    // 0.8.1c: Do NOT attach a fmt::layer to stdout or stderr. In raw mode
+    // Do NOT attach a fmt::layer to stdout or stderr. In raw mode
     // with the alternate screen, even stderr writes from tracing appear as
     // garbage text mixed into the TUI rendering (the terminal does not
     // separate stderr from the alt-screen buffer). All log events are still
     // captured by the ConsoleLayer (F1 overlay) for in-app viewing. Users
-    // who need a persistent log file can set RUST_LOG=debug and redirect:
-    //   nirc-rs 2>debug.log   (won't work — we no longer write to stderr)
-    // Instead, the ConsoleLayer is the sole output; for file logging, use
+    // who need a persistent log should not redirect stderr (nothing is
+    // written there); the ConsoleLayer is the sole output; for file logging, use
     // the per-channel ChannelLogger which writes to ~/.nirc/logs/.
     tracing_subscriber::registry()
         .with(console_layer)
@@ -235,6 +335,8 @@ async fn main() -> anyhow::Result<()> {
     let logger = Arc::new(ChannelLogger::new(log_config));
 
     let mut ctx = AppContext {
+        force_redraw: false,
+        vault: None,
         app: App::new(config.global.nickname.clone()),
         palette,
         theme: theme.clone(),
@@ -243,8 +345,6 @@ async fn main() -> anyhow::Result<()> {
         connected_protocols: Vec::new(),
         scroll_offsets: std::collections::HashMap::new(),
         highlight_nicks: { let mut s = HashSet::new(); s.insert(config.global.nickname.clone()); s },
-        notification_queue: VecDeque::new(),
-        show_transfers: false,
         console_anim: ConsoleAnim::Hidden,
         console_scroll: 0,
         winlist_vis: WinlistVis::Visible,
@@ -267,8 +367,13 @@ async fn main() -> anyhow::Result<()> {
         last_terminal_title: String::new(),
         last_history_save: std::time::Instant::now(),
         input_throttle: crate::core::throttle::InputThrottle::default(),
+        cached_local_ip: local_ip_str(),
+        cached_local_ip_at: std::time::Instant::now(),
+        session_state: std::collections::HashMap::new(),
     };
     ctx.app.ensure_tab(ProtocolType::Irc, "Status", "Status", true);
+    // Sync highlight nicks to App so route_message can detect mentions.
+    ctx.app.set_highlight_nicks(ctx.highlight_nicks.clone());
 
     // Auto-load feature: announce on the Status tab where the config was
     // (or wasn't) loaded from at startup. This gives the user an explicit
@@ -310,10 +415,9 @@ async fn main() -> anyhow::Result<()> {
     let (dispatcher_cmd_tx, dispatcher_cmd_rx) = mpsc::channel(64);
     let (event_tx, mut event_rx) = mpsc::channel(512);
 
-    // Transfers
-    let (msg_for_transfer_tx, _msg_for_transfer_rx) = mpsc::channel(32);
-    let transfer_manager = Arc::new(TransferManager::new(msg_for_transfer_tx));
-    let (_progress_tx, mut _progress_rx): (mpsc::Sender<crate::transfer::engine::TransferProgress>, _) = mpsc::channel(32);
+    // Transfers: IRC DCC tasks report here; the main loop keeps the list current.
+    let transfer_manager = Arc::new(TransferManager::new());
+    let (dcc_tx, mut dcc_rx) = mpsc::unbounded_channel::<protocols::DccEvent>();
 
     // Config file hot-reload watcher (checks mtime every 5 seconds).
     let (config_reload_tx, mut config_reload_rx) = mpsc::channel::<()>(4);
@@ -338,12 +442,11 @@ async fn main() -> anyhow::Result<()> {
         extra_highlight_words: config.notifications.extra_highlight_words.clone(),
         protocol_filter: Vec::new(),
         max_body_length: 200,
-        suppress_when_focused: false,
     };
     let mut notify_engine = NotifyEngine::new(&config.global.nickname, notify_config, notify_tx);
 
     // Plugins: load built-in (compile-time) plugins first, then scan
-    // ~/.nirc/plugins/ for dynamic .so/.dylib plugins (N-3.1).
+    // ~/.nirc/plugins/ for dynamic .so/.dylib plugins .
     let mut plugin_manager = PluginManager::new();
     plugin_manager.register(Box::new(plugins::UrlDetectorPlugin));
     let dyn_loaded = plugin_manager.load_from_dir();
@@ -357,21 +460,44 @@ async fn main() -> anyhow::Result<()> {
         info!(count = custom_keybindings.len(), "Custom keybindings loaded from config");
     }
 
-    // Noise identity keypair — used by ADC's encrypted C-C connections.
-    // (BitChat P2P identity generation was removed in 0.10.2; the underlying
-    // Noise primitive is retained because ADC's C-C connections use it.)
-    let _noise_keypair = engine::crypto::NoiseKeypair::generate();
-    info!(fingerprint = %_noise_keypair.fingerprint, "Noise identity key generated");
-
     // Spawn dispatcher with server entries (for TLS/SASL config lookup)
     let mut dispatcher = Dispatcher::new(dispatcher_cmd_rx, event_tx, config.global.nickname.clone());
     dispatcher.set_server_entries(config.servers.clone());
+    dispatcher.set_dcc_events(dcc_tx);
+    dispatcher.set_download_dir(config.transfers.download_path());
     // Feed persisted Matrix tokens into the dispatcher for session resume.
     dispatcher.set_matrix_tokens(ctx.matrix_tokens.clone());
     // Feed persisted Discord tokens into the dispatcher for session resume.
     dispatcher.set_discord_tokens(ctx.discord_tokens.clone());
-    let _msg_sender = dispatcher.message_sender();
+    let msg_sender = dispatcher.message_sender();
     tokio::spawn(async move { dispatcher.run().await; });
+
+    // System-security watcher: tails fail2ban.log / auth.log / syslog
+    // and emits Alert messages for SSH bans, port scans, firewall drops.
+    // Disabled by default — the user opts in via [security] in config.toml.
+    // Alerts route to a dedicated "VPS" tab + the active tab.
+    {
+        let sec_config = system::WatcherConfig::from_config(&config.security);
+        if sec_config.enabled {
+            info!("Starting system-security watcher");
+            // Proactively create the VPS tab so it appears in the winlist
+            // immediately, rather than only when the first alert arrives.
+            // The tab is a non-server tab (so it doesn't get the network-tab
+            // treatment) and starts with a brief "watching" notice.
+            let vps_idx = ctx.app.ensure_tab(ProtocolType::Irc, "VPS", "VPS Alerts", false);
+            if let Some(tab) = ctx.app.tab_at_mut(vps_idx) {
+                tab.push(ChatMessage::notice(
+                    ProtocolType::Irc, "VPS",
+                    "Security watcher started. Monitoring for fail2ban bans, SSH events, port scans, firewall drops, Caddy/nginx/Apache/Varnish errors, MariaDB/PostgreSQL failures, and Node.js/Laravel/Bagisto app errors.",
+                ));
+                tab.mark_joined();
+            }
+            system::spawn(sec_config, msg_sender.clone());
+        } else {
+            debug!("Security watcher disabled by config");
+        }
+    }
+    // msg_sender is dropped here — the security watchers hold their own clones.
 
     // Autoconnect: iterate `config.global.auto_connect` and issue a
     // `Command::Connect` for each entry. Each entry should be a server name
@@ -398,7 +524,13 @@ async fn main() -> anyhow::Result<()> {
 
     info!("All subsystems initialized. Entering main loop.");
 
-    let tick_rate = 80u64;
+    // 200 ms tick (5 fps). Plenty for a chat client — the only animation is
+    // the Quake console slide (150 ms) and the transfer ticker (3 s cycle).
+    // The previous 80 ms tick (12.5 fps) doubled the per-frame cost of every
+    // render-path operation (winlist projection, ChatView message slice, IP
+    // footnote, etc.) for no visible benefit. If the user enables the
+    // console overlay its slide completes in 200 ms either way.
+    let tick_rate = 200u64;
     let mut notification_flash: Option<std::time::Instant> = None;
     let mut last_tick = std::time::Instant::now();
 
@@ -410,6 +542,9 @@ async fn main() -> anyhow::Result<()> {
         // Tick the console animation each frame.
         ctx.console_anim = ctx.console_anim.tick(dt);
 
+        if std::mem::take(&mut ctx.force_redraw) {
+            let _ = tui.clear();
+        }
         tui.draw(|frame| {
             // ratatui 0.29: Frame has no .clear(). Fill the entire buffer
             // with empty cells to prevent stale artifacts on tab switches.
@@ -490,16 +625,20 @@ async fn main() -> anyhow::Result<()> {
                 } else {
                     None
                 };
-                render_top_status_bar(top_area, buf, &ctx.app, &ctx.theme,
-                    &ctx.connected_protocols, ctx.online_since, active_xfers,
-                    xfer_summary.as_ref());
+                render_top_status_bar(top_area, buf, &ctx.app, &ctx.theme, &TopBarInfo {
+                    connected: &ctx.connected_protocols,
+                    online_since: ctx.online_since,
+                    active_transfer_count: active_xfers,
+                    xfer_summary: xfer_summary.as_ref(),
+                });
             }
 
             // ── Chat area ──────────────────────────────────────────────────
             if let Some(tab) = ctx.app.tab_at(ctx.active_tab_idx) {
                 let scroll = ctx.scroll_offsets.get(&ctx.active_tab_idx).copied().unwrap_or(0);
                 let messages = tab.visible_messages(ctx.config.appearance.max_scrollback);
-                let chat_view = ChatView::new(messages, &ctx.theme, &ctx.highlight_nicks, scroll);
+                let chat_view = ChatView::new(messages, &ctx.theme, &ctx.highlight_nicks, scroll)
+                    .timestamps(ctx.config.appearance.show_timestamps);
                 chat_view.render(Rect::new(0, chat_top, width, chat_height), buf);
             }
 
@@ -511,12 +650,9 @@ async fn main() -> anyhow::Result<()> {
             // about. Non-IRC protocols and non-channel IRC tabs (PMs,
             // server tab) always appear.
             //
-            // `Visible` mode (the persistent toggle from F4) now
-            // shows the winlist even when only 1 tab exists. Previously
-            // the `tab_count() > 1` guard hid it, which made the toggle
-            // feel broken on a fresh connect. `Auto` and `Hidden` still
-            // require 2+ tabs so the winlist doesn't pop up uninvited on
-            // the bare Status tab.
+            // `Visible` mode (the persistent F4 toggle) shows the winlist
+            // even with a single tab; `Auto` and `Hidden` need 2+ tabs so
+            // it does not pop up uninvited on the bare Status tab.
             let wl_visible = match ctx.winlist_vis {
                 WinlistVis::Visible => true,
                 WinlistVis::Hidden => false,
@@ -542,8 +678,14 @@ async fn main() -> anyhow::Result<()> {
                 let has_network_tab = (0..ctx.app.tab_count())
                     .filter_map(|i| ctx.app.tab_at(i))
                     .any(|t| t.is_server && t.id != "IRC:Status" && !t.hidden);
-                let tabs: Vec<crate::core::app::Tab> = (0..ctx.app.tab_count())
-                    .filter_map(|i| ctx.app.tab_at(i).cloned())
+                // Project borrowed tabs into lightweight WinlistEntry values.
+                // This avoids deep-cloning every Tab (and its entire Vec<
+                // ChatMessage> message history) on every frame — the old
+                // `.cloned()` here was the single biggest CPU hog on long-
+                // running sessions, easily eating 50% CPU at 12.5 fps once
+                // each tab had thousands of messages.
+                let entries: Vec<WinlistEntry<'_>> = (0..ctx.app.tab_count())
+                    .filter_map(|i| ctx.app.tab_at(i))
                     .filter(|t| {
                         // Hide the global Status console when a real network
                         // tab exists. The Status tab is still alive in memory
@@ -554,19 +696,20 @@ async fn main() -> anyhow::Result<()> {
                         }
                         t.is_in_winlist() || t.id == active_id
                     })
+                    .map(WinlistEntry::from_tab)
                     .collect();
-                if !tabs.is_empty() {
+                if !entries.is_empty() {
                     // Find the active tab's index in the FILTERED list.
                     // The WinlistWidget highlights `active_idx` — passing the
                     // unfiltered index would highlight the wrong tab or
                     // panic if it's out of bounds.
-                    let filtered_active = tabs.iter().position(|t| t.id == active_id)
+                    let filtered_active = entries.iter().position(|e| e.id == active_id)
                         .unwrap_or(0);
                     let winlistchars = 16u16;
                     let winlistheight = 90u8;
-                    let conn_name = ctx.connected_protocols.iter().next()
+                    let conn_name = ctx.connected_protocols.first()
                         .map(|p| p.label()).unwrap_or("nirc");
-                    let winlist = WinlistWidget::new(&tabs, filtered_active, &ctx.palette,
+                    let winlist = WinlistWidget::new(&entries, filtered_active, &ctx.palette,
                         winlistchars, winlistheight, conn_name);
                     winlist.render(Rect::new(0, chat_top, width, chat_height), buf);
                 }
@@ -582,7 +725,7 @@ async fn main() -> anyhow::Result<()> {
             // progress. Appends local IP as a footnote when space allows.
             let (dl_count, ul_count) = transfer_manager.transfer_counts();
             let total_active = dl_count + ul_count;
-            if total_active > 0 && !ctx.show_transfers {
+            if total_active > 0 {
                 // Advance ticker every 3 seconds.
                 if ctx.xfer_ticker_timer.elapsed().as_secs() >= 3 {
                     ctx.xfer_ticker_idx = (ctx.xfer_ticker_idx + 1) % (total_active.max(1));
@@ -610,7 +753,7 @@ async fn main() -> anyhow::Result<()> {
                     let xfer_label = format!(" {} ", ticker_text);
                     let xfer_w = xfer_label.chars().count() as u16;
                     // Right-align on the status bar, leaving room for IP footnote.
-                    let ip_footnote = format!(" {}", local_ip_str());
+                    let ip_footnote = format!(" {}", ctx.cached_local_ip);
                     let ip_w = ip_footnote.chars().count() as u16;
                     let total_w = xfer_w + ip_w;
                     if total_w <= width {
@@ -627,9 +770,9 @@ async fn main() -> anyhow::Result<()> {
                             Style::default().fg(ctx.theme.accent).bg(ctx.theme.status_bg));
                     }
                 }
-            } else if !ctx.show_transfers {
+            } else {
                 // No active transfers — show IP footnote on the right.
-                let ip_footnote = format!(" {}", local_ip_str());
+                let ip_footnote = format!(" {}", ctx.cached_local_ip);
                 let ip_w = ip_footnote.chars().count() as u16;
                 if ip_w <= width {
                     let x = width - ip_w;
@@ -680,8 +823,7 @@ async fn main() -> anyhow::Result<()> {
                 }
 
                 // When console is visible, intercept F1/Escape/PgUp/PgDn for console.
-                // NOTE: F1 now opens the menu, not the console. The console is
-                // no longer directly accessible via a key binding in 0.9.0.
+                // The console opens from View > Debug Console; F1 or Esc closes it.
                 if ctx.console_anim.is_visible() {
                     use crossterm::event::KeyCode;
                     match key.code {
@@ -703,7 +845,14 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
 
-                let action = handle_input_key(key, &mut ctx.app, Some(&custom_keybindings));
+                // Keys bound at runtime with /bind run their command as if typed.
+                let runtime_binding = ctx.var_store.list_bindings().into_iter()
+                    .find(|(name, _)| parse_key_binding(name).is_some_and(|k| k.code == key.code && k.modifiers == key.modifiers))
+                    .map(|(_, command)| command);
+                let action = match runtime_binding {
+                    Some(command) => InputAction::SendMessage(command),
+                    None => handle_input_key(key, &mut ctx.app, Some(&custom_keybindings)),
+                };
                 match action {
                     InputAction::None => {}
                     InputAction::SendMessage(body) => {
@@ -737,11 +886,21 @@ async fn main() -> anyhow::Result<()> {
                                 }
                                 handle_user_command(&cmd, &mut ctx, &dispatcher_cmd_tx,
                                     &transfer_manager, &mut plugin_manager,
-                                    &mut notify_engine, &mut notification_flash, &logger).await;
+                                    &mut notify_engine, &logger).await;
+                                continue;
+                            }
+                            // `//text` sends the literal "/text"; any other
+                            // unknown command goes to a plugin or is refused,
+                            // never sent as chat (a mistyped /msg must not
+                            // leak its text into the channel).
+                            if !expanded.starts_with("//") {
+                                let reply = run_plugin_command(&mut plugin_manager, &expanded);
+                                ctx.app.route_message(reply);
                                 continue;
                             }
                         }
-                        // A7: user typed input — release scroll lock on the active tab.
+                        let expanded = expanded.strip_prefix('/').filter(|_| expanded.starts_with("//")).map(str::to_owned).unwrap_or(expanded);
+                        // User typed input — release scroll lock on the active tab.
                         ctx.scroll_offsets.insert(ctx.active_tab_idx, 0);
                         // Bump the active tab's last-activity timestamp so Ctrl-N
                         // priority ordering treats a tab the user is actively
@@ -749,7 +908,7 @@ async fn main() -> anyhow::Result<()> {
                         ctx.app.active_tab_mut().note_user_activity();
 
                         // ── Input throttle + line guard ───────────────────────────
-                        // The user reported accidentally spamming a channel with
+                        // Guards against accidentally spamming a channel with
                         // 20+ lines. Two protections apply here:
                         //   1. Split `expanded` on newlines (paste guard) — cap
                         //      the number of lines we'll send in one submission.
@@ -815,7 +974,7 @@ async fn main() -> anyhow::Result<()> {
                         }
                         handle_user_command(&cmd, &mut ctx, &dispatcher_cmd_tx,
                             &transfer_manager, &mut plugin_manager,
-                            &mut notify_engine, &mut notification_flash, &logger).await;
+                            &mut notify_engine, &logger).await;
                     }
                     InputAction::Quit => {
                         let _ = dispatcher_cmd_tx.send(Command::Quit { reason: None }).await;
@@ -845,23 +1004,9 @@ async fn main() -> anyhow::Result<()> {
                         }
                     }
                     InputAction::JumpUnread => {
-                        // Ctrl-N — naim-style "next active window".
-                        //
-                        // Original naim behaviour, per user description:
-                        //   "a ctrl-n brought the next active window regardless
-                        //    of origin protocol. it also kept prior convos as
-                        //    priority over non conversed channels."
-                        //
-                        // So instead of only jumping to a tab with unread
-                        // messages (the old behaviour, which silently did
-                        // nothing when nothing was unread), we now always
-                        // advance to the next tab in priority order:
-                        //   1. Unread tabs first (most recently active wins)
-                        //   2. Tabs with prior conversation but no unread
-                        //   3. Tabs with no conversation (server, fresh joins)
-                        // All protocols are mixed together — Ctrl-N never
-                        // stays inside the current protocol.
-                        let next = ctx.app.next_tab_by_priority(ctx.active_tab_idx);
+                        // Ctrl-N: next tab in creation order, across all
+                        // protocols (see App::next_cyclable_tab).
+                        let next = ctx.app.next_cyclable_tab(ctx.active_tab_idx);
                         if next != ctx.active_tab_idx {
                             ctx.prev_tab_idx = ctx.active_tab_idx;
                             ctx.app.switch_tab(next);
@@ -905,13 +1050,20 @@ async fn main() -> anyhow::Result<()> {
                         }
                     }
                     InputAction::ScrollUp => {
-                        // A7: scrolling up engages scroll lock (offset increases).
+                        // Scrolling up engages scroll lock (offset increases).
                         *ctx.scroll_offsets.entry(ctx.active_tab_idx).or_insert(0) += 10;
                     }
                     InputAction::ScrollDown => {
-                        // A7: scrolling down decreases offset; reaching 0 releases the lock.
+                        // Scrolling down decreases offset; reaching 0 releases the lock.
                         let e = ctx.scroll_offsets.entry(ctx.active_tab_idx).or_insert(0);
                         *e = e.saturating_sub(10);
+                        // If we've scrolled back to the bottom, also clear the
+                        // highlight scroll-lock — the user has "caught up".
+                        if *e == 0 {
+                            if let Some(tab) = ctx.app.tab_at_mut(ctx.active_tab_idx) {
+                                tab.set_highlight_locked(false);
+                            }
+                        }
                     }
                     InputAction::PrevBuffer => {
                         // Ctrl-P: previous buffer in priority order.
@@ -926,7 +1078,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                     InputAction::NextActiveBuffer => {
                         // Ctrl-A: next active buffer (same priority ordering as Ctrl-N).
-                        let next = ctx.app.next_tab_by_priority(ctx.active_tab_idx);
+                        let next = ctx.app.next_cyclable_tab(ctx.active_tab_idx);
                         if next != ctx.active_tab_idx {
                             ctx.prev_tab_idx = ctx.active_tab_idx;
                             ctx.app.switch_tab(next);
@@ -964,11 +1116,15 @@ async fn main() -> anyhow::Result<()> {
                     InputAction::ScrollToBottom => {
                         // Ins key: scroll to bottom (release scroll lock).
                         ctx.scroll_offsets.insert(ctx.active_tab_idx, 0);
+                        // Also clear highlight scroll-lock — user caught up.
+                        if let Some(tab) = ctx.app.tab_at_mut(ctx.active_tab_idx) {
+                            tab.set_highlight_locked(false);
+                        }
                     }
                     _ => {}
                 }
             }
-            Some(TuiEvent::Resize(_, _)) => {}
+            Some(TuiEvent::Resize) => {}
             Some(TuiEvent::Paste(text)) => {
                 for c in text.chars() { ctx.app.insert_char(c); }
             }
@@ -995,6 +1151,15 @@ async fn main() -> anyhow::Result<()> {
                 if ctx.last_history_save.elapsed() >= std::time::Duration::from_secs(30) {
                     history::save_all(&ctx.app, ctx.config.appearance.max_scrollback);
                     ctx.last_history_save = std::time::Instant::now();
+                }
+
+                // Refresh cached local IP every 60s. The footer renders this
+                // every frame; doing the socket/bind/connect/getsockname/close
+                // syscall dance per-frame was a measurable CPU contributor.
+                // 60s is plenty — the IP essentially never changes mid-session.
+                if ctx.cached_local_ip_at.elapsed() >= std::time::Duration::from_secs(60) {
+                    ctx.cached_local_ip = local_ip_str();
+                    ctx.cached_local_ip_at = std::time::Instant::now();
                 }
 
                 // Process any pending menu bar actions.
@@ -1026,17 +1191,15 @@ async fn main() -> anyhow::Result<()> {
                         }
                         "__internal:ctrl_n" => {
                             // Next unread window (same logic as Ctrl-N key binding).
-                            let next = ctx.app.next_tab_by_priority(ctx.active_tab_idx);
+                            let next = ctx.app.next_cyclable_tab(ctx.active_tab_idx);
                             if next != ctx.active_tab_idx {
                                 ctx.prev_tab_idx = ctx.active_tab_idx;
                                 ctx.app.switch_tab(next);
                                 ctx.active_tab_idx = next;
                             }
                         }
-                        "__internal:ctrl_l" => {
-                            // Force terminal redraw — a no-op here because ratatui
-                            // redraws every frame automatically.
-                        }
+                        "__internal:redraw" => ctx.force_redraw = true,
+                        "__internal:console" => ctx.console_anim = ctx.console_anim.toggle(),
                         s if s.starts_with("__prompt:") => {
                             // Inject a command prefix into the input bar for the user
                             // to complete. e.g. "__prompt:/join " → input becomes "/join "
@@ -1056,7 +1219,7 @@ async fn main() -> anyhow::Result<()> {
                             if let Some(cmd) = parse_command(&cmd_str) {
                                 handle_user_command(&cmd, &mut ctx, &dispatcher_cmd_tx,
                                     &transfer_manager, &mut plugin_manager,
-                                    &mut notify_engine, &mut notification_flash, &logger).await;
+                                    &mut notify_engine, &logger).await;
                             } else {
                                 // parse_command failed (likely missing required args).
                                 // Inject into input bar so the user can complete it.
@@ -1095,8 +1258,11 @@ async fn main() -> anyhow::Result<()> {
                             // The token is emitted by matrix.rs as a notice with prefix
                             // "[matrix-token]". We parse it, store it, and DON'T display
                             // the raw token to the user.
-                            if msg.protocol == ProtocolType::Matrix
-                                && msg.body.starts_with("[matrix-token] ")
+                            #[cfg(feature = "matrix")]
+                            let from_matrix = msg.protocol == ProtocolType::Matrix;
+                            #[cfg(not(feature = "matrix"))]
+                            let from_matrix = false;
+                            if from_matrix && msg.body.starts_with("[matrix-token] ")
                             {
                                 let token_line = msg.body.strip_prefix("[matrix-token] ").unwrap_or("");
                                 // Parse: user_id=@alice:matrix.org device_id=ABCD access_token=syt_...
@@ -1119,8 +1285,11 @@ async fn main() -> anyhow::Result<()> {
                             }
 
                             // Intercept Discord session notices for persistence.
-                            if msg.protocol == ProtocolType::Discord
-                                && msg.body.starts_with("[discord-session] ")
+                            #[cfg(feature = "discord")]
+                            let from_discord = msg.protocol == ProtocolType::Discord;
+                            #[cfg(not(feature = "discord"))]
+                            let from_discord = false;
+                            if from_discord && msg.body.starts_with("[discord-session] ")
                             {
                                 let line = msg.body.strip_prefix("[discord-session] ").unwrap_or("");
                                 let mut session_id: Option<String> = None;
@@ -1143,6 +1312,10 @@ async fn main() -> anyhow::Result<()> {
                             }
 
                             let hook = plugin_manager.dispatch_hook(&HookEvent::MessageReceived(msg.clone()));
+                            // A plugin's reply shows on Status; the message itself still goes through.
+                            if let HookResult::Response(text) = &hook {
+                                ctx.app.route_message(ChatMessage::notice(msg.protocol, "Status", text));
+                            }
                             match hook {
                                 HookResult::Pass | HookResult::Response(_) => {
                                     if notify_engine.on_message(&msg) {
@@ -1156,18 +1329,71 @@ async fn main() -> anyhow::Result<()> {
                                     {
                                         if let Some(new_nick) = msg.body.strip_prefix("You are now known as ") {
                                             ctx.app.nickname = new_nick.to_owned();
+                                            // Update highlight nicks so future mentions
+                                            // of the new nick are detected.
+                                            ctx.highlight_nicks.clear();
+                                            ctx.highlight_nicks.insert(new_nick.to_owned());
+                                            ctx.app.set_highlight_nicks(ctx.highlight_nicks.clone());
+                                            notify_engine.set_nick(new_nick);
                                         }
+                                    }
+                                    // Track joined/parted IRC channels in
+                                    // `session_state` so `/save` can persist
+                                    // them. The IRC backend phrases our own
+                                    // JOIN/PART/KICK as "You joined #foo",
+                                    // "You left #foo", "You were kicked from
+                                    // #foo by X" — we parse the channel name
+                                    // out of the body and attribute it to the
+                                    // most recently connected IRC server (the
+                                    // common case is a single IRC server; for
+                                    // multi-server the channel still gets
+                                    // saved, just under the last-connected
+                                    // server, which is usually right since
+                                    // users don't typically join the same
+                                    // channel name on two servers).
+                                    if msg.protocol == ProtocolType::Irc && msg.kind == MessageKind::Notice {
+                                        track_irc_channel_change(&mut ctx.session_state, &msg.body, &ctx.irc_server_hint);
                                     }
                                     // per-channel logging.
                                     logger.log(&msg, &ctx.irc_server_hint);
+                                    // Check if the destination tab is highlight-locked
+                                    // BEFORE route_message, so we can detect new messages
+                                    // arriving on a frozen tab and increment its scroll
+                                    // offset to keep the highlight visible.
+                                    let dest_source = if msg.kind == MessageKind::Private || msg.kind == MessageKind::Error {
+                                        if msg.is_own { msg.source.clone() } else { msg.sender.clone() }
+                                    } else { msg.source.clone() };
+                                    let dest_tab_key = format!("{}:{}", msg.protocol.tag(), dest_source);
+                                    let was_highlight_locked = ctx.app.find_tab(msg.protocol, &dest_source)
+                                        .and_then(|idx| ctx.app.tab_at(idx))
+                                        .map(|t| t.is_highlight_locked())
+                                        .unwrap_or(false);
                                     ctx.app.route_message(msg);
-                                    // A7: do NOT reset scroll_offsets here — if the user has
+                                    // If the tab was highlight-locked (frozen at a
+                                    // highlight line) and this new message went to the
+                                    // same tab, increment the scroll offset so the view
+                                    // stays frozen at the highlight instead of advancing.
+                                    // This is what "pauses the buffer" means: new messages
+                                    // pile up below the visible window, and the user must
+                                    // press PgDn or switch to the tab to catch up.
+                                    if was_highlight_locked {
+                                        if let Some(idx) = ctx.app.find_tab_by_key(&dest_tab_key) {
+                                            let e = ctx.scroll_offsets.entry(idx).or_insert(0);
+                                            *e += 1;
+                                        }
+                                    }
+                                    // Do NOT reset scroll_offsets here — if the user has
                                     // scrolled up, new messages should NOT auto-scroll the view.
                                     // The lock is released only by user input (PgDn or typing).
                                 }
                                 HookResult::Consume => { debug!("Message consumed by plugin"); }
                                 HookResult::Modified(modified) => {
                                     if let HookEvent::MessageReceived(m) = modified {
+                                        // Apply the same channel tracking to
+                                        // plugin-modified messages.
+                                        if m.protocol == ProtocolType::Irc && m.kind == MessageKind::Notice {
+                                            track_irc_channel_change(&mut ctx.session_state, &m.body, &ctx.irc_server_hint);
+                                        }
                                         logger.log(&m, &ctx.irc_server_hint);
                                         ctx.app.route_message(m);
                                     }
@@ -1185,6 +1411,47 @@ async fn main() -> anyhow::Result<()> {
                             }
                             if ctx.online_since.is_none() {
                                 ctx.online_since = Some(std::time::Instant::now());
+                            }
+                            // Track live session state so `/save` can persist
+                            // the connection. We look up the matching
+                            // `ServerEntry` from the startup config to copy
+                            // its address/TLS/extra fields — that way ad-hoc
+                            // `/connect irc.libera.chat` (no config entry)
+                            // still saves with a usable address, and a
+                            // `/connect libera` (matches a config entry)
+                            // preserves the entry's TLS/SASL settings.
+                            if !server.is_empty() {
+                                let entry = ctx.config.servers.iter()
+                                    .find(|e| &e.name == server || &e.address == server)
+                                    .cloned();
+                                let state = ctx.session_state
+                                    .entry((protocol, server.clone()))
+                                    .or_default();
+                                if let Some(e) = &entry {
+                                    if state.address.is_empty() {
+                                        state.address = e.address.clone();
+                                    }
+                                    state.tls = e.tls;
+                                    // Preserve SASL/extra settings from the
+                                    // config entry so they round-trip. We
+                                    // don't merge — we take the config's
+                                    // extras verbatim, since they may contain
+                                    // secrets (sasl_password, bot_token) we
+                                    // never want to lose from a `/save`.
+                                    if state.extra.is_empty() {
+                                        state.extra = e.extra.clone();
+                                    }
+                                } else if state.address.is_empty() {
+                                    // Ad-hoc connect with no config entry —
+                                    // use the server name as the address.
+                                    state.address = server.clone();
+                                    // Heuristic: standard TLS port 6697
+                                    // implies TLS, matching the dispatcher.
+                                    state.tls = server.ends_with(":6697")
+                                        || (protocol == ProtocolType::Irc
+                                            && !server.contains(':')
+                                            && cfg!(target_os = "linux"));
+                                }
                             }
                             // Proactively create a per-network tab so all
                             // subsequent connection notices (001 welcome,
@@ -1213,9 +1480,30 @@ async fn main() -> anyhow::Result<()> {
                             }
                             plugin_manager.dispatch_hook(&HookEvent::ProtocolConnected { protocol, server: server.clone() });
                         }
-                        DispatcherEvent::ProtocolDisconnected { protocol, reason } => {
+                        DispatcherEvent::ProtocolDisconnected { protocol, ref reason } => {
                             ctx.connected_protocols.retain(|p| *p != protocol);
-                            plugin_manager.dispatch_hook(&HookEvent::ProtocolDisconnected { protocol, reason });
+                            // Remove all session-state entries for this
+                            // protocol (a protocol disconnect drops every
+                            // server on that protocol — for IRC that's
+                            // typically just one). We keep the entry around
+                            // if `reason` suggests a transient reconnect
+                            // (auto_reconnect path), so a brief disconnect
+                            // doesn't wipe the channel list before the
+                            // reconnect completes. Heuristic: if reason
+                            // contains "Disconnected by user" we wipe;
+                            // otherwise (server-side disconnect, ping
+                            // timeout) we keep the state for the reconnect.
+                            let is_user_initiated = reason.contains("Disconnected by user");
+                            if is_user_initiated {
+                                let keys_to_remove: Vec<_> = ctx.session_state.keys()
+                                    .filter(|(p, _)| *p == protocol)
+                                    .cloned()
+                                    .collect();
+                                for key in keys_to_remove {
+                                    ctx.session_state.remove(&key);
+                                }
+                            }
+                            plugin_manager.dispatch_hook(&HookEvent::ProtocolDisconnected { protocol, reason: reason.clone() });
                         }
                         DispatcherEvent::LocalEvent { name, data } => {
                             match name.as_str() {
@@ -1234,7 +1522,10 @@ async fn main() -> anyhow::Result<()> {
                                 }
                                 _ => {
                                     // Generic local event: show as notice in Status.
+                                    #[cfg(feature = "matrix")]
                                     let proto = if name.starts_with("matrix_") { ProtocolType::Matrix } else { ProtocolType::Irc };
+                                    #[cfg(not(feature = "matrix"))]
+                                    let proto = ProtocolType::Irc;
                                     let msg = ChatMessage::notice(proto, "Status", &format!("[{}] {}", name, data));
                                     ctx.app.route_message(msg);
                                 }
@@ -1242,14 +1533,23 @@ async fn main() -> anyhow::Result<()> {
                         }
                     }
                 }
-                while let Ok(_progress) = _progress_rx.try_recv() {}
+                while let Ok(ev) = dcc_rx.try_recv() {
+                    let auto = match &ev {
+                        protocols::DccEvent::IncomingOffer { id, sender, .. } if ctx.config.transfers.auto_accepts(sender) => Some(id.clone()),
+                        _ => None,
+                    };
+                    if let Some(msg) = apply_dcc_event(&transfer_manager, ev) {
+                        ctx.app.route_message(msg);
+                    }
+                    if let Some(id) = auto {
+                        accept_file(&mut ctx, &dispatcher_cmd_tx, &transfer_manager, &id, "").await;
+                    }
+                }
                 while let Ok(notif) = notify_rx.try_recv() {
-                    let line = format!("[{}] {}", notif.title, notif.body);
-                    ctx.notification_queue.push_back(line);
-                    if ctx.notification_queue.len() > 50 { ctx.notification_queue.pop_front(); }
                     if matches!(notif.urgency, NotificationUrgency::Normal | NotificationUrgency::Critical) {
                         eprint!("\x07");
                     }
+                    desktop_notify(&notif);
                 }
             }
             None => {}
@@ -1267,6 +1567,143 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A slash command no built-in knows: run it through the plugin that
+/// registered it (checking its minimum argument count), or say it is unknown.
+fn run_plugin_command(plugins: &mut PluginManager, line: &str) -> ChatMessage {
+    let mut words = line.trim_start_matches('/').split_whitespace();
+    let name = words.next().unwrap_or("").to_lowercase();
+    let args: Vec<String> = words.map(str::to_owned).collect();
+    let status = |text: &str| ChatMessage::notice(ProtocolType::Irc, "Status", text);
+    match plugins.command_spec(&name) {
+        None => ChatMessage::error(ProtocolType::Irc, "Status", &format!("Unknown command /{name} (see /help; use //{name} to send it as text)")),
+        Some(spec) if args.len() < spec.min_args => status(&format!("Usage: /{name}: {}", spec.help)),
+        Some(_) => match plugins.handle_command(&name, &args) {
+            Some(reply) => status(&reply),
+            None => status(&format!("/{name}: no reply from its plugin")),
+        },
+    }
+}
+
+/// "Title (n):" followed by one "name<sep>value" line per entry.
+fn listing(title: &str, entries: Vec<(String, String)>, sep: &str) -> String {
+    if entries.is_empty() {
+        return format!("{title}: none");
+    }
+    let lines: Vec<String> = entries.iter().map(|(k, v)| format!("  {k}{sep}{v}")).collect();
+    format!("{title} ({}):\n{}", entries.len(), lines.join("\n"))
+}
+
+/// `~` and `~/...` expanded against the home directory.
+fn expand_home(path: &str) -> std::path::PathBuf {
+    match (path.strip_prefix('~'), dirs::home_dir()) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
+            home.join(rest.trim_start_matches('/'))
+        }
+        _ => std::path::PathBuf::from(path),
+    }
+}
+
+/// `/sendfile` and `/xfer`: add the file to the transfer list and have the
+/// IRC connection offer it over DCC. Other protocols have no file transfer.
+async fn offer_file(
+    ctx: &mut AppContext,
+    dispatcher_cmd_tx: &mpsc::Sender<Command>,
+    transfer_manager: &Arc<TransferManager>,
+    proto: ProtocolType,
+    target: &str,
+    path: &str,
+) {
+    let msg = if proto != ProtocolType::Irc {
+        ChatMessage::error(proto, target, &format!("File transfer works over IRC (DCC); {proto} has no file transfer in nirc-rs"))
+    } else {
+        match transfer_manager.queue_send(proto, target, &expand_home(path)) {
+            Ok(id) => {
+                let t = transfer_manager.get(&id);
+                let (name, size, full) = t.map(|t| (t.filename, t.file_size, t.local_path.display().to_string())).unwrap_or_default();
+                let _ = dispatcher_cmd_tx.send(Command::DccOffer { target: target.to_owned(), path: full, transfer_id: id.clone() }).await;
+                ChatMessage::notice(proto, target, &format!("{id}: offering {name} ({size} bytes) to {target}"))
+            }
+            Err(e) => ChatMessage::error(proto, target, &format!("Cannot send {path}: {e}")),
+        }
+    };
+    ctx.app.route_message(msg);
+}
+
+/// `/acceptfile <id> [folder]`: check the offer and the folder, then hand
+/// the accept to the IRC connections. The folder defaults to the user's
+/// download folder, else the home folder.
+async fn accept_file(
+    ctx: &mut AppContext,
+    dispatcher_cmd_tx: &mpsc::Sender<Command>,
+    transfer_manager: &Arc<TransferManager>,
+    id: &str,
+    folder: &str,
+) {
+    let pending = transfer_manager.get(&id.to_owned())
+        .filter(|t| t.direction == transfer::TransferDirection::Receive && t.state == transfer::TransferState::Pending);
+    let dir = if folder.is_empty() {
+        ctx.config.transfers.download_path()
+    } else {
+        expand_home(folder)
+    };
+    let msg = match pending {
+        None => ChatMessage::error(ProtocolType::Irc, "Status", &format!("No pending incoming transfer {id} (see /transfers)")),
+        Some(_) if !dir.is_dir() => ChatMessage::error(ProtocolType::Irc, "Status", &format!("{} is not a folder", dir.display())),
+        Some(t) => {
+            let _ = dispatcher_cmd_tx.send(Command::AcceptFile { transfer_id: id.to_owned(), save_path: dir.display().to_string() }).await;
+            ChatMessage::notice(t.protocol, &t.peer, &format!("{id}: receiving {} from {} into {}", t.filename, t.peer, dir.display()))
+        }
+    };
+    ctx.app.route_message(msg);
+}
+
+/// Apply one DCC event to the transfer list; returns the notice to show, if any.
+fn apply_dcc_event(tm: &TransferManager, ev: protocols::DccEvent) -> Option<ChatMessage> {
+    use protocols::DccEvent as E;
+    let peer_of = |id: &String| tm.get(id).map(|t| t.peer).unwrap_or_else(|| "Status".to_owned());
+    match ev {
+        // The IRC connection already showed the offer with its id.
+        E::IncomingOffer { id, sender, filename, size, .. } => {
+            tm.queue_receive(id, ProtocolType::Irc, &sender, &filename, size);
+            None
+        }
+        E::Offered { id, nick, addr, .. } => Some(ChatMessage::notice(ProtocolType::Irc, &nick, &format!(
+            "{id}: listening on {addr}; {nick} has {}s to accept", protocols::dcc::ACCEPT_TIMEOUT.as_secs()))),
+        E::Started { id } => { tm.update_state(&id, transfer::TransferState::Active); None }
+        E::Progress { id, bytes, .. } => { tm.update_progress(&id, bytes); None }
+        E::Complete { id, path, sha256, bytes } => {
+            tm.complete(&id, &path, &sha256, bytes);
+            Some(ChatMessage::notice(ProtocolType::Irc, &peer_of(&id), &format!(
+                "{id}: done, {bytes} bytes, {} (sha256 {sha256})", path.display())))
+        }
+        E::Failed { id, error } => {
+            tm.fail(&id, &error);
+            Some(ChatMessage::error(ProtocolType::Irc, &peer_of(&id), &format!("{id}: transfer failed: {error}")))
+        }
+    }
+}
+
+/// Show a desktop notification through `notify-send` (libnotify), when it
+/// is installed. Title and body go as arguments, never through a shell.
+fn desktop_notify(n: &crate::engine::notify::Notification) {
+    let urgency = match n.urgency {
+        NotificationUrgency::Low => "low",
+        NotificationUrgency::Normal => "normal",
+        NotificationUrgency::Critical => "critical",
+    };
+    let child = tokio::process::Command::new("notify-send")
+        .args(["--app-name=nirc-rs", "-u", urgency, "--", &n.title, &n.body])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    match child {
+        // Reap it in the background so it never lingers as a zombie.
+        Ok(mut c) => { tokio::spawn(async move { let _ = c.wait().await; }); }
+        Err(e) => tracing::debug!(%e, "notify-send unavailable"),
+    }
+}
+
 /// Handle a parsed user command from the input bar.
 async fn handle_user_command(
     cmd: &Command,
@@ -1274,8 +1711,7 @@ async fn handle_user_command(
     dispatcher_cmd_tx: &mpsc::Sender<Command>,
     transfer_manager: &Arc<TransferManager>,
     plugin_manager: &mut PluginManager,
-    _notify_engine: &mut NotifyEngine,
-    _notification_flash: &mut Option<std::time::Instant>,
+    notify_engine: &mut NotifyEngine,
     logger: &Arc<ChannelLogger>,
 ) {
     match cmd {
@@ -1299,7 +1735,7 @@ async fn handle_user_command(
         }
         Command::Help => {
             let help_text = concat!(
-                "nirc-rs 0.9.0 commands (naim-compatible):\n",
+                "nirc-rs ", env!("CARGO_PKG_VERSION"), " commands (naim-compatible):\n",
                 "\n",
                 "  Connection\n",
                 "    /connect <proto> <server>  Connect (TLS auto if port 6697)\n",
@@ -1338,11 +1774,11 @@ async fn handle_user_command(
                 "    /wallops <message>         /wall alias\n",
                 "\n",
                 "  Utility\n",
-                "    /set <var> [value]         Set/clear variable\n",
+                "    /set [var] [value]         Set/clear variable (bare: list all)\n",
                 "    /get <var>                 Print variable\n",
-                "    /alias <name> <command>    Define alias ($1, $2, $* expand)\n",
+                "    /alias [name] [command]    Define alias ($1, $2, $* expand; bare: list)\n",
                 "    /unalias <name>            Remove alias\n",
-                "    /bind <key> <command>      Bind key (^R, M-Tab, F5)\n",
+                "    /bind [key] [command]      Bind key (^R, M-Tab, F5; bare: list)\n",
                 "    /unbind <key>              Remove binding\n",
                 "    /eval <text>               Expand $vars and re-evaluate\n",
                 "    /source <file>             Load command file\n",
@@ -1363,15 +1799,18 @@ async fn handle_user_command(
                 "    /load [path]               Reload config (default or custom path)\n",
                 "    /clear /clearall           Clear windows\n",
                 "    /version /info             Show client version\n",
-                "    /sendfile <target> <path>  Send file (current protocol)\n",
-                "    /xfer <proto> <user> [path] Send file on specific protocol\n",
-                "    /transfers                 Toggle transfer panel\n",
+                "    /sendfile <nick> <path>    Offer a file over IRC DCC\n",
+                "    /xfer irc <nick> <path>    Same, naming the protocol\n",
+                "    /acceptfile <id> [folder]  Accept an incoming DCC offer\n",
+                "    /transfers                 List file transfers\n",
                 "    /plugins                   List plugins\n",
-                "    /vault <action>            Manage identities\n",
+                "    /vault create|unlock <pw>  Encrypted identity vault;\n",
+                "    /vault add <name> <proto> <cred> | remove <name> | list | lock\n",
+                "    //text                     Send text that starts with /\n",
                 "    /quit                      Quit\n",
                 "\n",
                 "Keys: End/Home=windows, Delete=del char, Insert=scroll bottom,\n",
-                "      Ctrl-N=jump unread, Ctrl-B=jump back, Ctrl-P=prev buffer,\n",
+                "      Ctrl-N=next window, Ctrl-B=jump back, Ctrl-P=prev buffer,\n",
                 "      Ctrl-A=next active, Ctrl-Z=highlight cycle,\n",
                 "      F1=menu, F4=winlist,\n",
                 "      PgUp/PgDn=scroll (locks when scrolled up),\n",
@@ -1379,7 +1818,7 @@ async fn handle_user_command(
                 "\n",
                 "Markup in messages: <B>, <I>, <U>, <R>, <FONT COLOR=\"red\">\n",
                 "\n",
-                "Matrix (0.2.0):\n",
+                "Matrix:\n",
                 "  /connect matrix <homeserver>  Connect (uses config for user/pass/SASL)\n",
                 "  /matrix login [user] <pass>   Re-login with different credentials\n",
                 "  /matrix logout                Log out and clear crypto state\n",
@@ -1394,65 +1833,55 @@ async fn handle_user_command(
                 "  /matrix reply <event_id> <t>  Reply to a specific event\n",
                 "  E2EE (megolm) is automatic for encrypted rooms.\n",
                 "\n",
-                "Discord (0.7.0):\n",
+                "Discord:\n",
                 "  /connect discord <name>    Connect (uses config for bot_token)\n",
                 "  /discord join <invite>     Join a guild by invite code\n",
                 "  /discord leave <guild>    Leave a guild\n",
                 "  /discord members <guild>  List guild members\n",
                 "  /discord servers           List joined guilds\n",
                 "\n",
-                "Stout (0.7.0):\n",
-                "  /connect stout <name>      Connect (Discord-API-compatible)\n",
+                "Stoat:\n",
+                "  /connect stoat <name>      Connect (bot_token or session_token)\n",
+                "  /stoat join <invite>       Join a server by invite code\n",
+                "  /stoat leave <server_id>   Leave a server\n",
+                "  /stoat members <server_id> List server members\n",
+                "  /stoat servers             List joined servers\n",
                 "\n",
-                "Spacebar (0.7.0):\n",
-                "  /connect spacebar <name>  Connect (Discord-API-compatible)\n",
-                "\n",
-                "Nerimity (0.7.0):\n",
-                "  /connect nerimity <name>   Connect (custom REST+WS)\n",
-                "\n",
-                "ADC/DC++ (0.4.0):\n",
+                "ADC/DC++:\n",
                 "  /connect adc <name>       Connect (port 411)\n",
                 "  /adc search <query>      Search hub for files\n",
                 "  /adc users                List users on hub\n",
                 "  /adc broadcast <msg>       Broadcast to hub\n",
                 "  /adc get <sid> <path>      Download file from user\n",
                 "\n",
-                "Media (0.10.1):\n",
+                "Media:\n",
                 "  /url <url>                 Open URL in OS default browser\n",
                 "  /video <url>               Launch video in OS default player\n",
-                "  /image <url>               Attempt inline image (falls back to /url)\n",
-                "\n",
-                "Note: BitChat P2P support was removed in 0.10.2 pending clarity on\n",
-                "      Jack Dorsey's BitChat project and the India courts situation.\n",
-                "      See NOTICES.md for the full rationale.\n",
+                "  /image <url>               Open an image in the desktop viewer\n",
             );
             let msg = ChatMessage::notice(ProtocolType::Irc, "Status", help_text);
             ctx.app.route_message(msg);
         }
+        #[cfg(feature = "discord")]
         Command::DiscordJoin { .. } | Command::DiscordLeave { .. }
         | Command::DiscordMembers { .. } | Command::DiscordServers => {
             // Forward Discord commands to dispatcher.
             let _ = dispatcher_cmd_tx.send(cmd.clone()).await;
         }
-        Command::StoutJoin { .. } | Command::StoutLeave { .. } | Command::StoutMembers { .. } | Command::StoutServers => {
+        #[cfg(feature = "stoat")]
+        Command::StoatJoin { .. } | Command::StoatLeave { .. } | Command::StoatMembers { .. } | Command::StoatServers => {
             let _ = dispatcher_cmd_tx.send(cmd.clone()).await;
         }
-        Command::SpacebarJoin { .. } | Command::SpacebarLeave { .. } | Command::SpacebarMembers { .. } | Command::SpacebarServers => {
-            let _ = dispatcher_cmd_tx.send(cmd.clone()).await;
-        }
-        Command::NerimityJoin { .. } | Command::NerimityLeave { .. } | Command::NerimityMembers { .. } | Command::NerimityServers => {
-            let _ = dispatcher_cmd_tx.send(cmd.clone()).await;
-        }
-        // NOTE: BitChat command handlers removed in 0.10.2. See NOTICES.md.
         Command::PluginList => {
             let plugins = plugin_manager.list_plugins();
             if plugins.is_empty() {
                 let msg = ChatMessage::notice(ProtocolType::Irc, "Status", "No plugins loaded.");
                 ctx.app.route_message(msg);
             } else {
-                let lines: Vec<String> = plugins.iter().map(|(name, enabled)| {
+                let lines: Vec<String> = plugins.iter().map(|(name, enabled, meta)| {
                     let status = if *enabled { "enabled" } else { "disabled" };
-                    format!("  {} [{}]", name, status)
+                    let by = if meta.author.is_empty() { String::new() } else { format!(" by {}", meta.author) };
+                    format!("  {} {} [{}]{}: {}", name, meta.version, status, by, meta.description)
                 }).collect();
                 let text = format!("Plugins ({}):\n{}", plugins.len(), lines.join("\n"));
                 let msg = ChatMessage::notice(ProtocolType::Irc, "Status", &text);
@@ -1516,47 +1945,40 @@ async fn handle_user_command(
             }
         }
         Command::ListTransfers => {
-            ctx.show_transfers = !ctx.show_transfers;
+            let all = transfer_manager.list_all();
+            let text = if all.is_empty() {
+                "No file transfers".to_owned()
+            } else {
+                let lines: Vec<String> = all.iter().map(|t| {
+                    let arrow = match t.direction { transfer::TransferDirection::Send => "\u{2191}", transfer::TransferDirection::Receive => "\u{2193}" };
+                    let eta = t.eta_secs().map(|s| format!(" eta {}:{:02}", s as u64 / 60, s as u64 % 60)).unwrap_or_default();
+                    let why = t.error.as_deref().map(|e| format!(" ({e})")).unwrap_or_default();
+                    format!("  {} {arrow} {} {}{eta}{why}", t.id, t.peer, t.progress_str())
+                }).collect();
+                format!("File transfers ({}):\n{}", all.len(), lines.join("\n"))
+            };
+            ctx.app.route_message(ChatMessage::notice(ProtocolType::Irc, "Status", &text));
         }
         Command::SendFile { target, path } => {
-            let tab = ctx.app.active_tab();
-            match transfer_manager.queue_send(tab.protocol, target, std::path::Path::new(path)) {
-                Ok(id) => {
-                    let msg = ChatMessage::notice(tab.protocol, target, &format!("Transfer queued: {id}"));
-                    ctx.app.route_message(msg);
-                }
-                Err(e) => {
-                    let msg = ChatMessage::error(tab.protocol, target, &format!("Send failed: {e}"));
-                    ctx.app.route_message(msg);
-                }
-            }
+            let proto = ctx.app.active_tab().protocol;
+            offer_file(ctx, dispatcher_cmd_tx, transfer_manager, proto, target, path).await;
         }
         Command::Xfer { protocol, target, path } => {
             // /xfer <protocol> <username> [filepath]
             match path {
                 Some(filepath) => {
-                    // File path given — queue the transfer directly.
-                    match transfer_manager.queue_send(*protocol, &target, std::path::Path::new(&filepath)) {
-                        Ok(id) => {
-                            let msg = ChatMessage::notice(*protocol, &target, &format!("Transfer queued: {id}"));
-                            ctx.app.route_message(msg);
-                        }
-                        Err(e) => {
-                            let msg = ChatMessage::error(*protocol, &target, &format!("Send failed: {e}"));
-                            ctx.app.route_message(msg);
-                        }
-                    }
+                    offer_file(ctx, dispatcher_cmd_tx, transfer_manager, *protocol, target, filepath).await;
                 }
                 None => {
                     // No file path — open a query tab for the user and prompt.
-                    ctx.app.ensure_tab(*protocol, &target, &target, false);
-                    if let Some(idx) = ctx.app.find_tab(*protocol, &target) {
+                    ctx.app.ensure_tab(*protocol, target, target, false);
+                    if let Some(idx) = ctx.app.find_tab(*protocol, target) {
                         ctx.prev_tab_idx = ctx.active_tab_idx;
                         ctx.app.switch_tab(idx);
                         ctx.active_tab_idx = idx;
                         ctx.scroll_offsets.insert(idx, 0);
                     }
-                    let msg = ChatMessage::notice(*protocol, &target,
+                    let msg = ChatMessage::notice(*protocol, target,
                         "No file specified. Usage: /xfer <protocol> <user> <filepath>\n\
                          Example: /xfer irc alice ~/share/file.tar.gz");
                     ctx.app.route_message(msg);
@@ -1564,18 +1986,7 @@ async fn handle_user_command(
             }
         }
         Command::AcceptFile { transfer_id, save_path } => {
-            if let Some(t) = transfer_manager.get(transfer_id) {
-                transfer_manager.queue_receive(
-                    transfer_id.clone(), t.protocol, &t.peer, &t.filename, t.file_size,
-                    std::path::Path::new(save_path),
-                );
-                let msg = ChatMessage::notice(t.protocol, &t.peer,
-                    &format!("Transfer accepted: {} -> {}", t.filename, save_path));
-                ctx.app.route_message(msg);
-            } else {
-                let msg = ChatMessage::error(ProtocolType::Irc, "Status", &format!("Transfer not found: {transfer_id}"));
-                ctx.app.route_message(msg);
-            }
+            accept_file(ctx, dispatcher_cmd_tx, transfer_manager, transfer_id, save_path).await;
         }
         Command::Echo { message } => {
             ctx.app.route_message(ChatMessage::notice(ProtocolType::Irc, "Status", message));
@@ -1589,8 +2000,8 @@ async fn handle_user_command(
             let tab = ctx.app.active_tab();
             let proto = tab.protocol;
             let title = target.clone();
-            ctx.app.ensure_tab(proto, &target, &title, false);
-            if let Some(idx) = ctx.app.find_tab(proto, &target) {
+            ctx.app.ensure_tab(proto, target, &title, false);
+            if let Some(idx) = ctx.app.find_tab(proto, target) {
                 ctx.prev_tab_idx = ctx.active_tab_idx;
                 ctx.app.switch_tab(idx);
                 ctx.active_tab_idx = idx;
@@ -1600,7 +2011,7 @@ async fn handle_user_command(
             if let Some(msg_body) = body {
                 let tab_target = target.as_str();
                 let nickname = ctx.app.nickname.clone();
-                let echo = ChatMessage::text(proto, tab_target, &nickname, &msg_body, true);
+                let echo = ChatMessage::text(proto, tab_target, &nickname, msg_body, true);
                 ctx.app.route_message(echo.clone());
                 ctx.app.active_tab_mut().mark_read();
                 logger.log(&echo, &ctx.irc_server_hint);
@@ -1706,12 +2117,31 @@ async fn handle_user_command(
             // path (`~/.config/nirc/config.toml` on Linux). The save is
             // atomic (temp-file + hard-link/rename), so a crash mid-write
             // will never leave a corrupt config on disk.
+            //
+            // CRITICAL: Before writing, sync the live session state
+            // (currently-connected servers + joined channels) back into
+            // `ctx.config`. Without this, `/save` only wrote the startup
+            // config — interactive `/connect` and `/join` work was lost,
+            // so the next launch wouldn't auto-connect or auto-join.
+            // `sync_config_from_session` updates `config.servers[].auto_join`
+            // and `config.global.auto_connect` from `ctx.session_state`,
+            // which is tracked from `ProtocolConnected`/`Disconnected` events
+            // and IRC "You joined"/"You left" notices.
+            let server_count = ctx.session_state.len();
+            let channel_count: usize = ctx.session_state.values()
+                .map(|s| s.joined_channels.len()).sum();
+            sync_config_from_session(&mut ctx.config, &ctx.session_state);
             match config::save_config(&ctx.config) {
                 Ok(()) => {
                     ctx.last_config_mtime = config_mtime();
                     let path = config::config_path();
                     let msg = ChatMessage::notice(ProtocolType::Irc, "Status",
-                        &format!("Config saved to {}", path.display()));
+                        &format!("Config saved to {} ({} server{}, {} channel{})",
+                            path.display(),
+                            server_count,
+                            if server_count == 1 { "" } else { "s" },
+                            channel_count,
+                            if channel_count == 1 { "" } else { "s" }));
                     ctx.app.route_message(msg);
                 }
                 Err(e) => {
@@ -1784,6 +2214,10 @@ async fn handle_user_command(
         }
 
         // ─── B7 utility commands (variables, aliases, bindings) ──────
+        Command::Set { name, .. } if name.is_empty() => {
+            let list = listing("Variables", ctx.var_store.list_vars(), " = ");
+            ctx.app.route_message(ChatMessage::notice(ProtocolType::Irc, "Status", &list));
+        }
         Command::Set { name, value } => {
             ctx.var_store.set_var(name, value);
             let msg = if value.is_empty() {
@@ -1799,6 +2233,10 @@ async fn handle_user_command(
                 None => ChatMessage::notice(ProtocolType::Irc, "Status", &format!("Variable not set: {}", name)),
             };
             ctx.app.route_message(msg);
+        }
+        Command::Alias { name, .. } if name.is_empty() => {
+            let list = listing("Aliases", ctx.var_store.list_aliases(), " -> ");
+            ctx.app.route_message(ChatMessage::notice(ProtocolType::Irc, "Status", &list));
         }
         Command::Alias { name, command } => {
             if command.is_empty() {
@@ -1819,6 +2257,10 @@ async fn handle_user_command(
                 ChatMessage::error(ProtocolType::Irc, "Status", &format!("No such alias: {}", name))
             };
             ctx.app.route_message(msg);
+        }
+        Command::Bind { key, .. } if key.is_empty() => {
+            let list = listing("Key bindings", ctx.var_store.list_bindings(), " -> ");
+            ctx.app.route_message(ChatMessage::notice(ProtocolType::Irc, "Status", &list));
         }
         Command::Bind { key, command } => {
             if command.is_empty() {
@@ -1856,10 +2298,15 @@ async fn handle_user_command(
                         let line = line.trim();
                         if line.is_empty() || line.starts_with('#') { continue; }
                         if let Some(cmd) = parse_command(line) {
-                            // Note: we can't await here recursively (would need BoxFuture),
-                            // so just forward to the dispatcher for protocol commands and
-                            // let local commands be best-effort.
-                            let _ = dispatcher_cmd_tx.send(cmd).await;
+                            // Each line runs exactly as if typed; a sourced
+                            // file may not source another (no loops).
+                            if matches!(cmd, Command::Source { .. } | Command::Quit { .. }) {
+                                ctx.app.route_message(ChatMessage::error(ProtocolType::Irc, "Status",
+                                    &format!("{expanded_path}: skipped {line:?} (not allowed in a sourced file)")));
+                                continue;
+                            }
+                            Box::pin(handle_user_command(&cmd, ctx, dispatcher_cmd_tx, transfer_manager,
+                                plugin_manager, notify_engine, logger)).await;
                             count += 1;
                         } else if !line.starts_with('/') {
                             // Plain text — treat as a /say to current window
@@ -1906,9 +2353,8 @@ async fn handle_user_command(
                             let unread = if tab.unread_count() > 0 {
                                 format!(" ({})", tab.unread_count())
                             } else { String::new() };
-                            lines.push_str(&format!("{} [{}] {} {}{}{}\n",
-                                marker, i, tab.id, tab.title, unread,
-                                if marker == "*" { "" } else { "" }));
+                            lines.push_str(&format!("{} [{}] {} {}{}\n",
+                                marker, i, tab.id, tab.title, unread));
                         }
                     }
                     let msg = ChatMessage::notice(ProtocolType::Irc, "Status", &lines);
@@ -1972,7 +2418,7 @@ async fn handle_user_command(
                 let msg = ChatMessage::notice(ProtocolType::Irc, "Status",
                     "Usage: /win name <newname>");
                 ctx.app.route_message(msg);
-            } else if ctx.app.rename_tab(&name) {
+            } else if ctx.app.rename_tab(name) {
                 let msg = ChatMessage::notice(ProtocolType::Irc, "Status",
                     &format!("Window renamed to '{}'", name));
                 ctx.app.route_message(msg);
@@ -1983,13 +2429,14 @@ async fn handle_user_command(
             }
         }
 
-        // ─── Phase D — Matrix UI-level commands ─────────────────────
+        // ─── Matrix UI-level commands ─────────────────────
         // Protocol-level Matrix commands (Logout, CreateRoom, Invite, Members,
         // Reply) are forwarded to the dispatcher. UI-level commands (Login,
         // Whoami, Devices, Verify, Backfill, React) are handled here.
+        #[cfg(feature = "matrix")]
         Command::MatrixLogin { user_id, password } => {
-            // For 0.2.0, Matrix login is done at connect time via /connect matrix <homeserver>.
-            // This command is for re-login with a different password.
+            // Matrix logs in at /connect matrix <homeserver>; this re-logs in
+            // with a different password.
             let body = if password.is_empty() {
                 "Usage: /matrix login [user_id] <password>".to_owned()
             } else {
@@ -1999,76 +2446,89 @@ async fn handle_user_command(
             let msg = ChatMessage::notice(ProtocolType::Matrix, "Status", &body);
             ctx.app.route_message(msg);
         }
+        #[cfg(feature = "matrix")]
         Command::MatrixWhoami => {
             // Forward to dispatcher which uses a oneshot channel to
             // query the live Matrix client and return the result via LocalEvent.
             let _ = dispatcher_cmd_tx.send(cmd.clone()).await;
         }
+        #[cfg(feature = "matrix")]
         Command::MatrixDevices => {
             // Forward to dispatcher (same oneshot pattern as Whoami).
             let _ = dispatcher_cmd_tx.send(cmd.clone()).await;
         }
+        #[cfg(feature = "matrix")]
         Command::MatrixVerify { user_id: _, device_id: _ } => {
             // D-3.5: Forward to dispatcher which uses oneshot channel to
             // the Matrix client for SAS verification flow.
             let _ = dispatcher_cmd_tx.send(cmd.clone()).await;
         }
+        #[cfg(feature = "matrix")]
         Command::MatrixVerifyConfirm | Command::MatrixVerifyCancel => {
             // D-3.5: Forward confirm/cancel to the Matrix client.
             let _ = dispatcher_cmd_tx.send(cmd.clone()).await;
         }
+        #[cfg(feature = "matrix")]
         Command::MatrixBackfill { count } => {
             let n = count.unwrap_or(50);
             let msg = ChatMessage::notice(ProtocolType::Matrix, "Status",
                 &format!("Matrix backfill of {} messages — use PgUp to scroll history (lazy loading is automatic)", n));
             ctx.app.route_message(msg);
         }
+        #[cfg(feature = "matrix")]
         Command::MatrixReact { event_id: _, emoji: _ } => {
             // Forward to dispatcher (protocol-level handler in matrix.rs).
             let _ = dispatcher_cmd_tx.send(cmd.clone()).await;
         }
         // MatrixLogout, MatrixCreateRoom, MatrixInvite, MatrixMembers, MatrixReply
         // are forwarded to the dispatcher for protocol-level handling.
+        #[cfg(feature = "matrix")]
         Command::MatrixLogout | Command::MatrixCreateRoom { .. }
         | Command::MatrixInvite { .. } | Command::MatrixMembers { .. }
         | Command::MatrixReply { .. } => {
             let _ = dispatcher_cmd_tx.send(cmd.clone()).await;
         }
         Command::Vault(action) => {
-            let notice = match action {
-                crate::core::command::VaultAction::Create { password } => {
-                    match crate::engine::Vault::create(password) {
-                        Ok(_) => "Vault created and locked".into(),
-                        Err(e) => format!("Vault create failed: {e}"),
+            use crate::core::command::VaultAction as V;
+            let notice = match (action, ctx.vault.as_mut()) {
+                (V::Create { password }, _) if password.is_empty() => "Usage: /vault create <password>".into(),
+                (V::Create { password }, _) => match crate::engine::Vault::create(password) {
+                    Ok(vault) => { ctx.vault = Some(vault); "Vault created and unlocked".into() }
+                    Err(e) => format!("Vault create failed: {e}"),
+                },
+                (V::Unlock { password }, _) => match crate::engine::Vault::unlock(password) {
+                    Ok(vault) => {
+                        let n = vault.list_id().len();
+                        ctx.vault = Some(vault);
+                        format!("Vault unlocked ({n} identit{})", if n == 1 { "y" } else { "ies" })
+                    }
+                    Err(e) => format!("Vault unlock failed: {e}"),
+                },
+                // Dropping the vault wipes its key from memory.
+                (V::Lock, _) => if ctx.vault.take().is_some() { "Vault locked".into() } else { "Vault is not unlocked".into() },
+                (V::AddIdentity { .. } | V::RemoveIdentity { .. } | V::ListIdentities, None) => "Unlock the vault first: /vault unlock <password>".into(),
+                (V::AddIdentity { name, protocol, credentials }, Some(vault)) => {
+                    let id = crate::engine::vault::Identity { name: name.clone(), protocol: protocol.to_string(), credentials: credentials.clone(), created_at: chrono::Utc::now() };
+                    match vault.add_identity(id) {
+                        Ok(()) => format!("Identity '{name}' ({protocol}) stored"),
+                        Err(e) => format!("Could not store '{name}': {e}"),
                     }
                 }
-                crate::core::command::VaultAction::Unlock { password } => {
-                    match crate::engine::Vault::unlock(password) {
-                        Ok(vault) => {
-                            let ids: Vec<String> = vault.list_id().iter().map(|i| i.name.clone()).collect();
-                            let _ = vault;
-                            if ids.is_empty() { "Vault unlocked (no identities stored)".into() }
-                            else { format!("Vault unlocked. Identities: {}", ids.join(", ")) }
-                        }
-                        Err(e) => format!("Vault unlock failed: {e}"),
-                    }
-                }
-                crate::core::command::VaultAction::Lock => "Vault locked".into(),
-                crate::core::command::VaultAction::AddIdentity { name, protocol, .. } => {
-                    format!("Identity '{name}' ({}) queued for vault (unlock vault first)", protocol)
-                }
-                crate::core::command::VaultAction::RemoveIdentity { name } => {
-                    format!("Identity '{name}' removal queued (unlock vault first)")
-                }
-                crate::core::command::VaultAction::ListIdentities => {
-                    "Unlock vault first with /vault unlock <password>".into()
+                (V::RemoveIdentity { name }, Some(vault)) => match vault.remove_identity(name) {
+                    Ok(true) => format!("Identity '{name}' removed"),
+                    Ok(false) => format!("No identity called '{name}'"),
+                    Err(e) => format!("Could not remove '{name}': {e}"),
+                },
+                (V::ListIdentities, Some(vault)) => {
+                    let names: Vec<String> = vault.list_id().iter().map(|i| format!("  {} ({})", i.name, i.protocol)).collect();
+                    if names.is_empty() { "Vault is empty".into() } else { format!("Identities ({}):\n{}", names.len(), names.join("\n")) }
                 }
             };
             let msg = ChatMessage::notice(ProtocolType::Irc, "Status", &notice);
             ctx.app.route_message(msg);
         }
         Command::Quit { .. } => {}
-        // ── Media commands (0.10.1) ───────────────────────────────────
+        // ── Media commands ───────────────────────────────────
         // /url <url> — open in OS default browser via xdg-open / open / start.
         Command::Url { target } => {
             let url = target.trim().to_string();
@@ -2138,67 +2598,25 @@ async fn handle_user_command(
                 }
             }
         }
-        // /image <url> — attempt inline rendering. If the terminal doesn't
-        // support an inline-image protocol, fall back to /url behaviour.
+        // /image <url>: open in the desktop's image viewer.
         Command::Image { target } => {
             let url = target.trim().to_string();
             if url.is_empty() {
                 let msg = ChatMessage::notice(
                     ProtocolType::Irc, "Status",
-                    "Usage: /image <url> — attempts to render the image inline in the TUI",
+                    "Usage: /image <url>: open an image in the desktop image viewer",
                 );
                 ctx.app.route_message(msg);
                 return;
             }
-            let protocol = crate::tui::media::detect_image_protocol();
+            // The terminal view is text only; images open in the desktop's viewer.
             let kind = crate::tui::media::classify_url(&url);
-            if kind != crate::tui::media::MediaKind::Image {
-                let warn = ChatMessage::notice(
-                    ProtocolType::Irc, "Status",
-                    &format!("Note: {url} doesn't look like an image; trying OS handler instead"),
-                );
-                ctx.app.route_message(warn);
-                // Fall through to external open below.
-                let _ = crate::tui::media::open_external(&url);
-                return;
-            }
-            let result = crate::tui::media::try_render_inline_image(&url, protocol);
-            match result {
-                crate::tui::media::ImageRenderResult::Rendered => {
-                    let msg = ChatMessage::notice(
-                        ProtocolType::Irc, "Status",
-                        &format!("Rendered image inline: {url}"),
-                    );
-                    ctx.app.route_message(msg);
-                }
-                crate::tui::media::ImageRenderResult::Unsupported => {
-                    // Inline not supported — fall back to opening externally.
-                    let msg = ChatMessage::notice(
-                        ProtocolType::Irc, "Status",
-                        &format!(
-                            "Inline image rendering not supported in this terminal ({:?}); opening externally",
-                            protocol,
-                        ),
-                    );
-                    ctx.app.route_message(msg);
-                    let _ = crate::tui::media::open_external(&url);
-                }
-                crate::tui::media::ImageRenderResult::FetchFailed(reason) => {
-                    let msg = ChatMessage::error(
-                        ProtocolType::Irc, "Status",
-                        &format!("Image fetch failed: {reason}"),
-                    );
-                    ctx.app.route_message(msg);
-                }
-                crate::tui::media::ImageRenderResult::TooLarge => {
-                    let msg = ChatMessage::notice(
-                        ProtocolType::Irc, "Status",
-                        &format!("Image too large to render inline; opening externally: {url}"),
-                    );
-                    ctx.app.route_message(msg);
-                    let _ = crate::tui::media::open_external(&url);
-                }
-            }
+            let msg = match crate::tui::media::open_external(&url) {
+                Ok(()) if kind == crate::tui::media::MediaKind::Image => ChatMessage::notice(ProtocolType::Irc, "Status", &format!("Opened image: {url}")),
+                Ok(()) => ChatMessage::notice(ProtocolType::Irc, "Status", &format!("{url} does not look like an image; opened it with the default handler")),
+                Err(e) => ChatMessage::error(ProtocolType::Irc, "Status", &format!("Cannot open {url}: {e}")),
+            };
+            ctx.app.route_message(msg);
         }
         // Handle /nick locally to update the UI nickname immediately
         // (status bars read ctx.app.nickname), then forward to the dispatcher
@@ -2206,6 +2624,7 @@ async fn handle_user_command(
         Command::Nick { new_nick } => {
             let old_nick = ctx.app.nickname.clone();
             ctx.app.nickname = new_nick.clone();
+            notify_engine.set_nick(new_nick);
             let msg = ChatMessage::notice(ProtocolType::Irc, "Status",
                 &format!("Nick changed: {old_nick} -> {new_nick}"));
             ctx.app.route_message(msg);
@@ -2278,7 +2697,7 @@ async fn handle_user_command(
                 Command::Whois { .. } => "whois",
                 Command::Ctcp { .. } => "ctcp",
                 Command::Notice { .. } => "notice",
-                Command::Raw { .. } | Command::Quote { .. } => "raw",
+                Command::Raw { .. } => "raw",
                 Command::Server { .. } => "server",
                 Command::NewConn { .. } => "newconn",
                 Command::Say { .. } => "say",
@@ -2289,14 +2708,8 @@ async fn handle_user_command(
                     return;
                 }
             };
-            if plugin_manager.is_plugin_command(cmd_name) {
-                if let Some(response) = plugin_manager.handle_command(cmd_name, &[]) {
-                    let msg = ChatMessage::notice(ProtocolType::Irc, "Status", &response);
-                    ctx.app.route_message(msg);
-                }
-            } else {
-                let _ = dispatcher_cmd_tx.send(cmd.clone()).await;
-            }
+            // Built-in commands always run; plugins see them through hooks.
+            let _ = dispatcher_cmd_tx.send(cmd.clone()).await;
             plugin_manager.dispatch_hook(&HookEvent::PostCommand(cmd_name));
         }
     }
@@ -2337,11 +2750,13 @@ fn buf_set_string(buf: &mut ratatui::buffer::Buffer, x: u16, y: u16, s: &str, st
 }
 
 /// Get the local machine's IP address as a string for the footer.
-/// Returns the first non-loopback IPv4 address, or "127.0.0.1" as fallback.
+/// The address of the interface holding the default route, or "127.0.0.1".
+/// A UDP connect only consults the routing table; no packet is sent, and
+/// the target is a documentation address (RFC 5737).
 fn local_ip_str() -> String {
     std::net::UdpSocket::bind("0.0.0.0:0")
         .ok()
-        .and_then(|s| s.connect("8.8.8.8:80").ok().map(|_| s))
+        .and_then(|s| s.connect("192.0.2.1:9").ok().map(|_| s))
         .and_then(|s| s.local_addr().ok())
         .map(|a| a.ip().to_string())
         .unwrap_or_else(|| "127.0.0.1".to_owned())
@@ -2365,8 +2780,8 @@ fn shellexpand_path(path: &str) -> String {
 /// first one. If no server tab exists at all (e.g. pre-connect), fall back to
 /// the global "Status" console.
 ///
-/// This collapses what used to be ~50 hardcoded `ProtocolType::Irc, "Status"`
-/// notice call sites into a single helper that follows the user's context.
+/// Notices go through this helper so they follow the user's context
+/// instead of always landing on the IRC Status tab.
 fn status_target(ctx: &AppContext) -> (ProtocolType, String) {
     // Prefer the active tab if it's a server tab.
     if let Some(tab) = ctx.app.tab_at(ctx.active_tab_idx) {
@@ -2415,10 +2830,382 @@ fn apply_loaded_config(ctx: &mut AppContext, new_config: config::NaimConfig) {
         ctx.highlight_nicks.insert(new_config.global.nickname.clone());
         ctx.app.nickname = new_config.global.nickname.clone();
     }
+    // Sync highlight nicks to App so route_message can detect mentions.
+    ctx.app.set_highlight_nicks(ctx.highlight_nicks.clone());
     ctx.config = new_config;
     ctx.palette = NaimPalette::from_theme(&config::resolve_theme(
         &ctx.config.appearance.theme,
         &ctx.config.appearance.custom_colors,
     ));
     ctx.theme = Theme::from_palette(&ctx.palette);
+}
+
+/// Update `session_state` in response to an IRC self-join/part/kick notice.
+///
+/// The IRC backend phrases our own JOIN/PART/KICK events as:
+///   - "You joined #foo"            (plain JOIN)
+///   - "You joined #foo (account: X)" (extended-join JOIN)
+///   - "You left #foo"              (PART, no reason)
+///   - "You left #foo (reason)"     (PART with reason)
+///   - "You were kicked from #foo by X"        (KICK, no reason)
+///   - "You were kicked from #foo by X (reason)" (KICK with reason)
+///
+/// We parse the channel name out of the body and add/remove it from the
+/// server's `joined_channels` list. The server is identified by
+/// `irc_server_hint` — the most recently connected IRC server — which is
+/// correct for the common single-IRC-server case.
+fn track_irc_channel_change(
+    session_state: &mut std::collections::HashMap<(ProtocolType, String), SessionServerState>,
+    body: &str,
+    irc_server_hint: &str,
+) {
+    // Extract channel name. IRC channels start with '#', '&', '!', or '+'.
+    // We find the first whitespace-delimited token that starts with one of
+    // these characters — that's the channel name. The token may have a
+    // trailing ')' if extended-join formatted it as "#foo (account: X)" —
+    // we strip trailing punctuation.
+    let channel = body.split_whitespace().find(|tok| {
+        tok.starts_with('#') || tok.starts_with('&') || tok.starts_with('!') || tok.starts_with('+')
+    }).map(|tok| tok.trim_end_matches('(').trim_end_matches(')').to_owned());
+    let Some(channel) = channel else { return };
+
+    let is_join = body.starts_with("You joined ");
+    let is_part = body.starts_with("You left ");
+    let is_kick = body.starts_with("You were kicked from ");
+    if !is_join && !is_part && !is_kick {
+        return;
+    }
+
+    // Attribute to the hinted server. If no hint is set yet (shouldn't
+    // happen, but be defensive), there's nothing we can do — bail.
+    if irc_server_hint.is_empty() {
+        return;
+    }
+    let key = (ProtocolType::Irc, irc_server_hint.to_owned());
+    let state = session_state.entry(key).or_default();
+
+    if is_join {
+        // Avoid duplicates — a re-join after a kick shouldn't double the entry.
+        if !state.joined_channels.iter().any(|c| c.eq_ignore_ascii_case(&channel)) {
+            state.joined_channels.push(channel);
+        }
+    } else {
+        // PART or KICK — remove the channel (case-insensitive match, since
+        // some servers normalize channel case).
+        state.joined_channels.retain(|c| !c.eq_ignore_ascii_case(&channel));
+    }
+}
+
+/// Sync live session state back into the in-memory config so `/save` writes
+/// a config that will reproduce the current session on next launch.
+///
+/// `ctx.config` holds the file as loaded at startup; the servers and
+/// channels added with `/connect` and `/join` live only in `session_state`.
+/// For each live server this finds or creates the matching `ServerEntry`
+/// (by `name` or `address`), copies `address`, `tls`, `extra` and
+/// `auto_join` from the session, and lists it in `global.auto_connect`.
+/// Servers no longer connected are dropped from `auto_connect`.
+///   3. Leave any `ServerEntry` that has NO matching session_state entry
+///      alone — it might be a config-only entry the user wants to keep for
+///      manual `/connect` later. We only touch `auto_connect`, not the
+///      entry itself, in that case.
+///
+/// This produces a config where `auto_connect = ["libera"]` and
+/// `[[servers]] name = "libera" auto_join = ["#foo", "#bar"]` — exactly
+/// what's needed for the next launch to reproduce this session.
+fn sync_config_from_session(
+    config: &mut config::NaimConfig,
+    session_state: &std::collections::HashMap<(ProtocolType, String), SessionServerState>,
+) {
+    // Build the new auto_connect list from live session state, preserving
+    // the startup order for entries that were already there.
+    let mut new_auto_connect: Vec<String> = Vec::new();
+    // First, keep existing auto_connect entries that are still connected.
+    for name in &config.global.auto_connect {
+        if session_state.keys().any(|(_, n)| n == name)
+            && !new_auto_connect.iter().any(|n| n == name) {
+                new_auto_connect.push(name.clone());
+            }
+    }
+    // Then append newly-connected servers in connection order. We can't
+    // recover the exact connection order from a HashMap, so we sort
+    // alphabetically for stable output.
+    let mut new_servers: Vec<String> = session_state.keys()
+        .filter(|(_, n)| !config.global.auto_connect.iter().any(|ac| ac == n))
+        .map(|(_, n)| n.clone())
+        .collect();
+    new_servers.sort();
+    for name in new_servers {
+        if !new_auto_connect.contains(&name) {
+            new_auto_connect.push(name);
+        }
+    }
+    config.global.auto_connect = new_auto_connect;
+
+    // Now update each server entry from session state.
+    for ((protocol, server_name), state) in session_state {
+        // Find or create the ServerEntry.
+        let idx = config.servers.iter().position(|e| {
+            &e.name == server_name || &e.address == server_name || e.address == state.address
+        });
+        let entry = if let Some(i) = idx {
+            &mut config.servers[i]
+        } else {
+            // Create a new entry. We only reach here for ad-hoc `/connect`
+            // commands that had no matching config entry.
+            config.servers.push(config::ServerEntry {
+                name: server_name.clone(),
+                protocol: *protocol,
+                address: state.address.clone(),
+                nickname: None,
+                password: None,
+                auto_join: Vec::new(),
+                tls: state.tls,
+                auto_reconnect: true,
+                extra: state.extra.clone(),
+            });
+            let last = config.servers.len() - 1;
+            &mut config.servers[last]
+        };
+
+        // Update address/tls/extra from live state if the live state has
+        // better info (e.g. the entry was created ad-hoc and we now know
+        // the resolved address).
+        if entry.address.is_empty() || entry.address == *server_name {
+            entry.address = state.address.clone();
+        }
+        entry.tls = state.tls;
+        // Merge extra: keep existing keys, add new ones from session state.
+        for (k, v) in &state.extra {
+            entry.extra.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        // Update the joined channels list. We sort for stable output so
+        // repeated `/save`s don't churn the file with re-ordered lists.
+        let mut channels = state.joined_channels.clone();
+        channels.sort();
+        // Dedup case-insensitively — defensive, in case the same channel
+        // arrived with different casing (some servers normalize).
+        let mut seen = std::collections::HashSet::new();
+        channels.retain(|c| seen.insert(c.to_ascii_lowercase()));
+        entry.auto_join = channels;
+        // Ensure the entry's protocol is set correctly (in case the user
+        // reconnected with a different protocol to the same name).
+        entry.protocol = *protocol;
+    }
+
+    // For server entries that are in the config but NOT in session_state
+    // (user disconnected), clear their auto_join (since we're not in those
+    // channels anymore) and remove them from auto_connect. We keep the
+    // entry itself so the user can `/connect <name>` again without
+    // re-entering the address.
+    for entry in &mut config.servers {
+        let in_session = session_state.get(&(entry.protocol, entry.name.clone())).is_some()
+            || session_state.values().any(|s| s.address == entry.address);
+        if !in_session {
+            entry.auto_join.clear();
+        }
+    }
+    // Remove disconnected servers from auto_connect (already handled above
+    // by only adding connected ones, but be explicit for clarity).
+    config.global.auto_connect.retain(|name| {
+        session_state.keys().any(|(_, n)| n == name)
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{NaimConfig, ServerEntry, GlobalConfig};
+
+    /// `/save` with no live session state should leave `auto_connect` empty
+    /// and not add any server entries. This is the "fresh start" case.
+    #[test]
+    fn sync_config_no_session_state_clears_auto_connect() {
+        let mut config = NaimConfig {
+            global: GlobalConfig { auto_connect: vec!["oldlibera".into()], ..GlobalConfig::default() },
+            servers: vec![ServerEntry {
+                name: "oldlibera".into(),
+                protocol: ProtocolType::Irc,
+                address: "irc.libera.chat:6697".into(),
+                nickname: None, password: None,
+                auto_join: vec!["#old".into()],
+                tls: true, auto_reconnect: true, extra: Default::default(),
+            }],
+            ..NaimConfig::default()
+        };
+        let session = std::collections::HashMap::new();
+        sync_config_from_session(&mut config, &session);
+        assert!(config.global.auto_connect.is_empty(),
+            "disconnected servers must not be in auto_connect");
+        // The server entry itself is preserved (so the user can reconnect
+        // manually), but its auto_join is cleared (we're not in those channels).
+        assert_eq!(config.servers.len(), 1);
+        assert!(config.servers[0].auto_join.is_empty(),
+            "disconnected server's auto_join must be cleared");
+    }
+
+    /// `/save` with one connected IRC server + 2 joined channels should
+    /// populate `auto_connect = ["libera"]` and the server entry's
+    /// `auto_join = ["#foo", "#bar"]`.
+    #[test]
+    fn sync_config_one_server_two_channels() {
+        let mut config = NaimConfig::default();
+        let mut session = std::collections::HashMap::new();
+        session.insert(
+            (ProtocolType::Irc, "libera".into()),
+            SessionServerState {
+                address: "irc.libera.chat:6697".into(),
+                tls: true,
+                joined_channels: vec!["#foo".into(), "#bar".into()],
+                extra: Default::default(),
+            },
+        );
+        sync_config_from_session(&mut config, &session);
+        assert_eq!(config.global.auto_connect, vec!["libera"]);
+        assert_eq!(config.servers.len(), 1);
+        let entry = &config.servers[0];
+        assert_eq!(entry.name, "libera");
+        assert_eq!(entry.address, "irc.libera.chat:6697");
+        assert!(entry.tls);
+        // Channels are sorted for stable output.
+        assert_eq!(entry.auto_join, vec!["#bar", "#foo"]);
+    }
+
+    /// `/save` with an ad-hoc `/connect` (no pre-existing ServerEntry) should
+    /// create a new ServerEntry from the session state.
+    #[test]
+    fn sync_config_creates_entry_for_ad_hoc_connect() {
+        let mut config = NaimConfig::default();
+        let mut session = std::collections::HashMap::new();
+        session.insert(
+            (ProtocolType::Irc, "irc.efnet.org".into()),
+            SessionServerState {
+                address: "irc.efnet.org:6667".into(),
+                tls: false,
+                joined_channels: vec!["#test".into()],
+                extra: Default::default(),
+            },
+        );
+        sync_config_from_session(&mut config, &session);
+        assert_eq!(config.servers.len(), 1);
+        assert_eq!(config.servers[0].name, "irc.efnet.org");
+        assert_eq!(config.servers[0].address, "irc.efnet.org:6667");
+        assert!(!config.servers[0].tls);
+        assert_eq!(config.servers[0].auto_join, vec!["#test"]);
+    }
+
+    /// `/save` should preserve SASL/extra settings from the existing
+    /// ServerEntry — we must not lose credentials on save.
+    #[test]
+    fn sync_config_preserves_sasl_extra() {
+        let mut extra = std::collections::HashMap::new();
+        extra.insert("sasl_username".into(), "alice".into());
+        extra.insert("sasl_password".into(), "secret".into());
+        extra.insert("sasl_mechanism".into(), "plain".into());
+        let mut config = NaimConfig {
+            servers: vec![ServerEntry {
+                name: "libera".into(),
+                protocol: ProtocolType::Irc,
+                address: "irc.libera.chat:6697".into(),
+                nickname: None, password: None,
+                auto_join: vec![],
+                tls: true, auto_reconnect: true,
+                extra: extra.clone(),
+            }],
+            ..NaimConfig::default()
+        };
+        let mut session = std::collections::HashMap::new();
+        session.insert(
+            (ProtocolType::Irc, "libera".into()),
+            SessionServerState {
+                address: "irc.libera.chat:6697".into(),
+                tls: true,
+                joined_channels: vec!["#foo".into()],
+                extra: std::collections::HashMap::new(), // session has no extras
+            },
+        );
+        sync_config_from_session(&mut config, &session);
+        // SASL extras must survive the save.
+        assert_eq!(config.servers[0].extra.get("sasl_username"), Some(&"alice".to_string()));
+        assert_eq!(config.servers[0].extra.get("sasl_password"), Some(&"secret".to_string()));
+        assert_eq!(config.servers[0].extra.get("sasl_mechanism"), Some(&"plain".to_string()));
+        // And the joined channel must be added.
+        assert_eq!(config.servers[0].auto_join, vec!["#foo"]);
+    }
+
+    /// `track_irc_channel_change` should add channels on "You joined" and
+    /// remove them on "You left" / "You were kicked".
+    #[test]
+    fn track_join_and_part() {
+        let mut session = std::collections::HashMap::new();
+        // Join #foo
+        track_irc_channel_change(&mut session, "You joined #foo", "libera");
+        assert_eq!(
+            session.get(&(ProtocolType::Irc, "libera".into())).unwrap().joined_channels,
+            vec!["#foo".to_string()]
+        );
+        // Join #bar
+        track_irc_channel_change(&mut session, "You joined #bar", "libera");
+        assert_eq!(
+            session.get(&(ProtocolType::Irc, "libera".into())).unwrap().joined_channels,
+            vec!["#foo".to_string(), "#bar".to_string()]
+        );
+        // Leave #foo
+        track_irc_channel_change(&mut session, "You left #foo", "libera");
+        assert_eq!(
+            session.get(&(ProtocolType::Irc, "libera".into())).unwrap().joined_channels,
+            vec!["#bar".to_string()]
+        );
+        // Kicked from #bar
+        track_irc_channel_change(&mut session, "You were kicked from #bar by op", "libera");
+        assert!(
+            session.get(&(ProtocolType::Irc, "libera".into())).unwrap().joined_channels.is_empty()
+        );
+    }
+
+    /// Extended-join format "You joined #foo (account: alice)" must parse.
+    #[test]
+    fn track_extended_join_format() {
+        let mut session = std::collections::HashMap::new();
+        track_irc_channel_change(&mut session, "You joined #foo (account: alice)", "libera");
+        assert_eq!(
+            session.get(&(ProtocolType::Irc, "libera".into())).unwrap().joined_channels,
+            vec!["#foo".to_string()]
+        );
+    }
+
+    /// "You left #foo (reason)" must parse the channel, not include the reason.
+    #[test]
+    fn track_part_with_reason() {
+        let mut session = std::collections::HashMap::new();
+        track_irc_channel_change(&mut session, "You joined #foo", "libera");
+        track_irc_channel_change(&mut session, "You left #foo (bye)", "libera");
+        assert!(
+            session.get(&(ProtocolType::Irc, "libera".into())).unwrap().joined_channels.is_empty()
+        );
+    }
+
+    /// Non-self join/part notices ("alice joined") must be ignored — we
+    /// only track OUR OWN joins/parts.
+    #[test]
+    fn track_ignores_other_users_join() {
+        let mut session = std::collections::HashMap::new();
+        track_irc_channel_change(&mut session, "alice joined", "libera");
+        track_irc_channel_change(&mut session, "bob left", "libera");
+        // No session state should have been created.
+        assert!(session.is_empty());
+    }
+
+    /// Re-joining a channel we're already in shouldn't duplicate the entry.
+    #[test]
+    fn track_join_dedup() {
+        let mut session = std::collections::HashMap::new();
+        track_irc_channel_change(&mut session, "You joined #foo", "libera");
+        track_irc_channel_change(&mut session, "You joined #foo", "libera");
+        track_irc_channel_change(&mut session, "You joined #FOO", "libera"); // case-insensitive
+        assert_eq!(
+            session.get(&(ProtocolType::Irc, "libera".into())).unwrap().joined_channels.len(),
+            1
+        );
+    }
 }

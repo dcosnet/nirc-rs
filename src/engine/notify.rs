@@ -1,4 +1,4 @@
-//! Notification system — Phase 17.
+//! Notification system.
 //!
 //! Provides desktop notifications, terminal bell, and highlight-based alerts.
 //! Uses the `notify-rust` pattern (or a simple fallback) for desktop notifications.
@@ -20,10 +20,6 @@ pub struct Notification {
     pub body: String,
     /// Priority determines the delivery method.
     pub urgency: NotificationUrgency,
-    /// The protocol that generated this notification.
-    pub protocol: ProtocolType,
-    /// Timestamp when the notification was created.
-    pub created_at: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,8 +47,6 @@ pub struct NotifyConfig {
     pub protocol_filter: Vec<ProtocolType>,
     /// Maximum notification body length.
     pub max_body_length: usize,
-    /// Suppress notifications when the terminal is focused.
-    pub suppress_when_focused: bool,
 }
 
 impl Default for NotifyConfig {
@@ -64,7 +58,6 @@ impl Default for NotifyConfig {
             extra_highlight_words: Vec::new(),
             protocol_filter: Vec::new(),
             max_body_length: 200,
-            suppress_when_focused: false,
         }
     }
 }
@@ -116,7 +109,7 @@ impl NotifyEngine {
             }
             MessageKind::Private => (true, NotificationUrgency::Normal),
             MessageKind::Error => (true, NotificationUrgency::Critical),
-            MessageKind::FileTransfer { filename: _, size_bytes: _, .. } => {
+            MessageKind::FileTransfer { .. } => {
                 (true, NotificationUrgency::Normal)
             }
             MessageKind::Action | MessageKind::Notice => {
@@ -126,6 +119,7 @@ impl NotifyEngine {
                     (false, NotificationUrgency::Low)
                 }
             }
+            MessageKind::Alert => (true, NotificationUrgency::Critical),
         };
 
         if !should_notify {
@@ -146,6 +140,7 @@ impl NotifyEngine {
             MessageKind::Private => format!("{} — PM from {}", msg.protocol.label(), msg.sender),
             MessageKind::FileTransfer { filename, .. } => format!("{} — File: {}", msg.protocol.label(), filename),
             MessageKind::Error => format!("{} — Error", msg.protocol.label()),
+            MessageKind::Alert => format!("{} — Security Alert", msg.protocol.label()),
             _ => format!("{} — {}", msg.protocol.label(), msg.source),
         };
 
@@ -168,8 +163,6 @@ impl NotifyEngine {
             title,
             body,
             urgency,
-            protocol: msg.protocol,
-            created_at: Instant::now(),
         };
 
         // Terminal bell for highlights.
@@ -202,38 +195,14 @@ impl NotifyEngine {
         })
     }
 
-    /// Update the own nickname (e.g. after NICK change).
+    /// Follow a nickname change: highlights match the new nick, not the old
+    /// one (unless the old one is also a configured highlight word).
     pub fn set_nick(&mut self, nick: &str) {
-        self.own_nick = nick.to_lowercase();
-        self.highlight_words.insert(nick.to_lowercase());
-    }
-
-    /// Add an extra highlight word.
-    pub fn add_highlight_word(&mut self, word: &str) {
-        self.highlight_words.insert(word.to_lowercase());
-    }
-
-    /// Remove a highlight word (except own nick).
-    pub fn remove_highlight_word(&mut self, word: &str) {
-        if word.to_lowercase() != self.own_nick {
-            self.highlight_words.remove(&word.to_lowercase());
+        let old = std::mem::replace(&mut self.own_nick, nick.to_lowercase());
+        if !self.config.extra_highlight_words.iter().any(|w| w.to_lowercase() == old) {
+            self.highlight_words.remove(&old);
         }
-    }
-}
-
-/// Simple in-process notification display (for terminal/TUI integration).
-/// In a GUI context, this would use the platform's notification daemon.
-pub fn display_terminal_notification(notif: &Notification) {
-    match notif.urgency {
-        NotificationUrgency::Critical => {
-            eprintln!("\x07[!!] {} — {}", notif.title, notif.body);
-        }
-        NotificationUrgency::Normal => {
-            eprintln!("\x07[*] {} — {}", notif.title, notif.body);
-        }
-        NotificationUrgency::Low => {
-            debug!(title = %notif.title, body = %notif.body, "Low-priority notification suppressed");
-        }
+        self.highlight_words.insert(self.own_nick.clone());
     }
 }
 
@@ -297,7 +266,7 @@ mod tests {
 
     #[test]
     fn extra_highlight_word() {
-        let (tx, mut rx) = mpsc::channel(8);
+        let (tx, _rx) = mpsc::channel(8);
         let cfg = NotifyConfig { extra_highlight_words: vec!["urgent".into()], ..Default::default() };
         let mut engine = NotifyEngine::new("testuser", cfg, tx);
         let msg = make_msg(MessageKind::Text, "bob", "this is urgent news");

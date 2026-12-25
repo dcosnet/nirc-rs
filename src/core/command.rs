@@ -1,4 +1,4 @@
-/// User-facing slash-command parser.
+//! User-facing slash-command parser.
 
 use crate::core::protocol::ProtocolType;
 use std::str::FromStr;
@@ -30,7 +30,10 @@ pub enum Command {
     /// `/xfer <protocol> <username> [filepath]` — send file to a user on a
     /// specific protocol, optionally specifying the file path upfront.
     Xfer { protocol: ProtocolType, target: String, path: Option<String> },
+    /// `/acceptfile <id> [folder]`; an empty folder means the download folder.
     AcceptFile { transfer_id: String, save_path: String },
+    /// A validated `/sendfile`, forwarded by the UI to the IRC connection.
+    DccOffer { target: String, path: String, transfer_id: String },
     ListTransfers,
     Clear,
     Help,
@@ -64,7 +67,6 @@ pub enum Command {
     Ctcp { target: String, request: Option<String>, message: Option<String> }, // /ctcp <target> [request] [message]
     Notice { target: String, message: String }, // /notice <target> <message>
     Raw { line: String },                   // /raw <line> — send raw IRC line
-    Quote { line: String },                 // /quote <line> — alias for /raw
 
     // Buddy/ignore
     Ignore { target: Option<String> },      // /ignore [target] — toggle ignore
@@ -138,50 +140,47 @@ pub enum Command {
     /// `/win name <newname>` — rename current window.
     WinName { name: String },
 
-    // ─── Phase D — Matrix protocol commands ────────────────────────
-    /// `/matrix login <user_id> <password>` — password login to current homeserver.
-    /// If user_id is omitted, uses the configured user_id from the matching ServerEntry.
+    // ─── Matrix protocol commands ────────────────────────
+    // Gated by the "matrix" cargo feature.
+    #[cfg(feature = "matrix")]
     MatrixLogin { user_id: Option<String>, password: String },
-    /// `/matrix logout` — log out and clear local crypto state.
+    #[cfg(feature = "matrix")]
     MatrixLogout,
-    /// `/matrix create <name> [alias]` — create a new room.
+    #[cfg(feature = "matrix")]
     MatrixCreateRoom { name: String, alias: Option<String> },
-    /// `/matrix invite <user_id>` — invite user to current room.
+    #[cfg(feature = "matrix")]
     MatrixInvite { user_id: String },
-    /// `/matrix members [room]` — list members of current or specified room.
+    #[cfg(feature = "matrix")]
     MatrixMembers { room: Option<String> },
-    /// `/matrix whoami` — show current user ID and device ID.
+    #[cfg(feature = "matrix")]
     MatrixWhoami,
-    /// `/matrix verify <user_id> [device_id]` — start SAS verification.
-    /// If device_id is omitted, verifies all devices of the user.
+    #[cfg(feature = "matrix")]
     MatrixVerify { user_id: String, device_id: Option<String> },
-    /// `/matrix verify-confirm` — confirm a pending SAS verification.
+    #[cfg(feature = "matrix")]
     MatrixVerifyConfirm,
-    /// `/matrix verify-cancel` — cancel a pending SAS verification.
+    #[cfg(feature = "matrix")]
     MatrixVerifyCancel,
-    /// `/matrix devices` — list our own devices.
+    #[cfg(feature = "matrix")]
     MatrixDevices,
-    /// `/matrix backfill [count]` — backfill messages for current room.
-    /// Default count: 50.
+    #[cfg(feature = "matrix")]
     MatrixBackfill { count: Option<u32> },
-    /// `/matrix react <event_id> <emoji>` — react to a message.
-    /// Note: requires getting event_id from somewhere (e.g. /matrix last-event).
-    /// The UX for selecting target messages is under active design.
+    #[cfg(feature = "matrix")]
     MatrixReact { event_id: String, emoji: String },
-    /// `/matrix reply <event_id> <text>` — reply to a specific event.
+    #[cfg(feature = "matrix")]
     MatrixReply { event_id: String, body: String },
 
-    // ─── Phase E — ADC/DC++ commands ─────────────────────────────
-    /// `/adc search <query>` — search the ADC hub for files.
+    // ─── ADC/DC++ commands ─────────────────────────────
+    // Gated by the "adc" cargo feature.
+    #[cfg(feature = "adc")]
     AdcSearch { query: String },
-    /// `/adc users` — list users currently on the ADC hub.
+    #[cfg(feature = "adc")]
     AdcUsers,
-    /// `/adc broadcast <message>` — send a broadcast message to the hub.
+    #[cfg(feature = "adc")]
     AdcBroadcast { body: String },
-    /// `/adc get <sid> <path>` — download a file from an ADC user.
+    #[cfg(feature = "adc")]
     AdcGetFile { target_sid: String, path: String },
 
-    // ─── Media commands (0.10.1) ───────────────────────────────────
+    // ─── Media commands ───────────────────────────────────────────
     /// `/url <url>` — open a URL in the OS default browser/handler.
     /// Refuses non-http/https/ftp schemes for safety. Useful for opening
     /// links that the user can't click directly in the TUI.
@@ -198,37 +197,26 @@ pub enum Command {
     /// prompt line.
     Image { target: String },
 
-    // ─── Phase I — Discord commands ──────────────────────
-    /// `/discord join <invite>` — join a guild by invite code.
+    // ─── Discord commands ──────────────────────
+    // Gated by the "discord" cargo feature.
+    #[cfg(feature = "discord")]
     DiscordJoin { invite: String },
-    /// `/discord leave <guild_id>` — leave a guild.
+    #[cfg(feature = "discord")]
     DiscordLeave { guild_id: String },
-    /// `/discord members <guild_id>` — list guild members.
+    #[cfg(feature = "discord")]
     DiscordMembers { guild_id: String },
-    /// `/discord servers` — list joined guilds.
+    #[cfg(feature = "discord")]
     DiscordServers,
 
-    // ─── Stout commands (Discord-API-compatible) ──────────
-    StoutJoin { invite: String },
-    StoutLeave { guild_id: String },
-    StoutMembers { guild_id: String },
-    StoutServers,
-
-    // ─── Spacebar commands (Discord-API-compatible) ──────
-    SpacebarJoin { invite: String },
-    SpacebarLeave { guild_id: String },
-    SpacebarMembers { guild_id: String },
-    SpacebarServers,
-
-    // ─── Nerimity commands (custom REST+WS) ──────────────
-    NerimityJoin { invite: String },
-    NerimityLeave { server_id: String },
-    NerimityMembers { server_id: String },
-    NerimityServers,
-
-    // NOTE: BitChat (P2P) commands were removed in 0.10.2 pending clarity
-    // on Jack Dorsey's BitChat project and the India courts situation.
-    // See NOTICES.md for the full rationale.
+    // ─── Stoat commands (stoat.chat, formerly Revolt) ─────
+    #[cfg(feature = "stoat")]
+    StoatJoin { invite: String },
+    #[cfg(feature = "stoat")]
+    StoatLeave { server_id: String },
+    #[cfg(feature = "stoat")]
+    StoatMembers { server_id: String },
+    #[cfg(feature = "stoat")]
+    StoatServers,
 
     // ─── N-3.1: Plugin management commands ────────────────────────────
     /// `/plugins` — list loaded plugins.
@@ -357,18 +345,20 @@ pub fn parse_command(input: &str) -> Option<Command> {
             }
         }
         "sendfile" | "dcc-send" => Some(Command::SendFile { target: args.first()?.clone(), path: args.get(1)?.clone() }),
-        "acceptfile" => Some(Command::AcceptFile { transfer_id: args.first()?.clone(), save_path: args.get(1).cloned().unwrap_or_else(|| ".".to_owned()) }),
+        "acceptfile" => Some(Command::AcceptFile { transfer_id: args.first()?.clone(), save_path: args.get(1).cloned().unwrap_or_default() }),
         "xfer" => {
             // /xfer <protocol> <username> [filepath]
             let proto_str = args.first()?.to_ascii_lowercase();
             let proto = match proto_str.as_str() {
                 "irc" => ProtocolType::Irc,
+                #[cfg(feature = "matrix")]
                 "matrix" | "mtx" => ProtocolType::Matrix,
+                #[cfg(feature = "discord")]
                 "discord" | "dc" => ProtocolType::Discord,
+                #[cfg(feature = "adc")]
                 "adc" => ProtocolType::Adc,
-                "stout" => ProtocolType::Stout,
-                "spacebar" | "sb" => ProtocolType::Spacebar,
-                "nerimity" | "nm" => ProtocolType::Nerimity,
+                #[cfg(feature = "stoat")]
+                "stoat" | "stout" => ProtocolType::Stoat,
                 _ => return None,
             };
             let target = args.get(1)?.clone();
@@ -432,26 +422,27 @@ pub fn parse_command(input: &str) -> Option<Command> {
             })
         }
 
-        // ─── B7 utility commands ─────────────────────────────────────
+        // ─── utility commands ─────────────────────────────────────
+        // With no arguments, /set, /alias and /bind list what is defined.
         "set" => Some(Command::Set {
-            name: args.first()?.clone(),
+            name: args.first().cloned().unwrap_or_default(),
             value: args.get(1).map(|_v| args[1..].join(" ")).unwrap_or_default(),
         }),
         "get" => Some(Command::Get { name: args.first()?.clone() }),
         "alias" => Some(Command::Alias {
-            name: args.first()?.clone(),
+            name: args.first().cloned().unwrap_or_default(),
             command: args.get(1).map(|_c| args[1..].join(" ")).unwrap_or_default(),
         }),
         "unalias" => Some(Command::Unalias { name: args.first()?.clone() }),
         "bind" => Some(Command::Bind {
-            key: args.first()?.clone(),
+            key: args.first().cloned().unwrap_or_default(),
             command: args.get(1).map(|_c| args[1..].join(" ")).unwrap_or_default(),
         }),
         "unbind" => Some(Command::Unbind { key: args.first()?.clone() }),
         "eval" => Some(Command::Eval { text: args.join(" ") }),
         "source" => Some(Command::Source { file: args.first()?.clone() }),
 
-        // ─── B8 window management commands ───────────────────────────
+        // ─── window management commands ───────────────────────────
         // /win [N | list | new | close [name] | name <newname>]
         // NOTE: "window" is intentionally NOT an alias here — it remains an
         // alias for /query / /open (see earlier match arm) (alternate alias)
@@ -469,9 +460,10 @@ pub fn parse_command(input: &str) -> Option<Command> {
             }
         }
 
-        // ─── Phase D — Matrix protocol commands ─────────────────────
+        // ─── Matrix protocol commands ─────────────────────
         // NOTE: "m" is intentionally NOT an alias here — it remains an alias
         // for /msg (see earlier match arm). Users must type the full /matrix.
+        #[cfg(feature = "matrix")]
         "matrix" => {
             match args.first().map(|s| s.as_str()) {
                 Some("login") => {
@@ -544,6 +536,7 @@ pub fn parse_command(input: &str) -> Option<Command> {
         }
 
         // ─── ADC/DC++ commands ────────────────────────────────
+        #[cfg(feature = "adc")]
         "adc" | "dc" | "dc++" => {
             let sub = args.first().map(|s| s.to_lowercase());
             match sub.as_deref() {
@@ -570,6 +563,7 @@ pub fn parse_command(input: &str) -> Option<Command> {
         }
 
         // ─── Discord commands ───────────────────────────
+        #[cfg(feature = "discord")]
         "discord" => {
             let sub = args.first().map(|s| s.to_lowercase());
             match sub.as_deref() {
@@ -590,39 +584,18 @@ pub fn parse_command(input: &str) -> Option<Command> {
             }
         }
 
-        // ─── Stout, Spacebar, Nerimity commands ──────────
-        "stout" => {
+        #[cfg(feature = "stoat")]
+        "stoat" | "stout" => {
             let sub = args.first().map(|s| s.to_lowercase());
             match sub.as_deref() {
-                Some("join") => Some(Command::StoutJoin { invite: args.get(1)?.clone() }),
-                Some("leave") => Some(Command::StoutLeave { guild_id: args.get(1)?.clone() }),
-                Some("members") => Some(Command::StoutMembers { guild_id: args.get(1)?.clone() }),
-                Some("servers") | Some("guilds") | Some("list") => Some(Command::StoutServers),
-                _ => None,
-            }
-        }
-        "spacebar" => {
-            let sub = args.first().map(|s| s.to_lowercase());
-            match sub.as_deref() {
-                Some("join") => Some(Command::SpacebarJoin { invite: args.get(1)?.clone() }),
-                Some("leave") => Some(Command::SpacebarLeave { guild_id: args.get(1)?.clone() }),
-                Some("members") => Some(Command::SpacebarMembers { guild_id: args.get(1)?.clone() }),
-                Some("servers") | Some("guilds") | Some("list") => Some(Command::SpacebarServers),
-                _ => None,
-            }
-        }
-        "nerimity" => {
-            let sub = args.first().map(|s| s.to_lowercase());
-            match sub.as_deref() {
-                Some("join") => Some(Command::NerimityJoin { invite: args.get(1)?.clone() }),
-                Some("leave") => Some(Command::NerimityLeave { server_id: args.get(1)?.clone() }),
-                Some("members") => Some(Command::NerimityMembers { server_id: args.get(1)?.clone() }),
-                Some("servers") | Some("list") => Some(Command::NerimityServers),
+                Some("join") => Some(Command::StoatJoin { invite: args.get(1)?.clone() }),
+                Some("leave") => Some(Command::StoatLeave { server_id: args.get(1)?.clone() }),
+                Some("members") => Some(Command::StoatMembers { server_id: args.get(1)?.clone() }),
+                Some("servers") | Some("list") => Some(Command::StoatServers),
                 _ => None,
             }
         }
 
-        // NOTE: `/bitchat` and `/p2p` commands removed in 0.10.2.
         // See NOTICES.md for the rationale.
 
         // ─── N-3.1: Plugin management commands ────────────────────────
@@ -632,7 +605,7 @@ pub fn parse_command(input: &str) -> Option<Command> {
         "plugin-enable" => Some(Command::PluginEnable { name: args.first()?.clone() }),
         "plugin-disable" => Some(Command::PluginDisable { name: args.first()?.clone() }),
 
-        // ─── Media commands (0.10.1) ───────────────────────────────────
+        // ─── Media commands ───────────────────────────────────────────
         // /url <url>     — open in OS default browser
         // /video <url>   — open in OS default video player
         // /image <url>   — attempt inline rendering, fall back to /url
@@ -687,12 +660,14 @@ impl FromStr for ProtocolType {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
             "irc" => Ok(ProtocolType::Irc),
+            #[cfg(feature = "matrix")]
             "matrix" => Ok(ProtocolType::Matrix),
+            #[cfg(feature = "adc")]
             "adc" | "dc" | "dc++" => Ok(ProtocolType::Adc),
+            #[cfg(feature = "discord")]
             "discord" => Ok(ProtocolType::Discord),
-            "stout" => Ok(ProtocolType::Stout),
-            "spacebar" => Ok(ProtocolType::Spacebar),
-            "nerimity" => Ok(ProtocolType::Nerimity),
+            #[cfg(feature = "stoat")]
+            "stoat" | "stout" => Ok(ProtocolType::Stoat),
             other => Err(format!("unknown protocol: {other}")),
         }
     }
@@ -946,7 +921,11 @@ mod tests {
             Command::WinName { name: "mywindow".to_owned() });
     }
 
-    // ─── Phase D — Matrix command tests ─────────────────────────────
+    // ─── Matrix command tests ─────────────────────────────
+    // Gated by the "matrix" feature — skipped when Matrix is compiled out.
+    #[cfg(feature = "matrix")]
+    #[cfg(feature = "matrix")]
+
     #[test]
     fn parse_matrix_login_full() {
         assert_eq!(parse_command("/matrix login @alice:matrix.org hunter2").unwrap(),
@@ -955,6 +934,8 @@ mod tests {
                 password: "hunter2".to_owned(),
             });
     }
+    #[cfg(feature = "matrix")]
+
     #[test]
     fn parse_matrix_login_password_only() {
         assert_eq!(parse_command("/matrix login hunter2").unwrap(),
@@ -963,6 +944,8 @@ mod tests {
                 password: "hunter2".to_owned(),
             });
     }
+    #[cfg(feature = "matrix")]
+
     #[test]
     fn parse_matrix_login_multi_word_password() {
         assert_eq!(parse_command("/matrix login @alice:matrix.org my secret password").unwrap(),
@@ -971,11 +954,15 @@ mod tests {
                 password: "my secret password".to_owned(),
             });
     }
+    #[cfg(feature = "matrix")]
+
     #[test]
     fn parse_matrix_logout() {
         assert_eq!(parse_command("/matrix logout").unwrap(),
             Command::MatrixLogout);
     }
+    #[cfg(feature = "matrix")]
+
     #[test]
     fn parse_matrix_create() {
         assert_eq!(parse_command("/matrix create My Room").unwrap(),
@@ -984,6 +971,8 @@ mod tests {
                 alias: Some("Room".to_owned()),
             });
     }
+    #[cfg(feature = "matrix")]
+
     #[test]
     fn parse_matrix_create_name_only() {
         assert_eq!(parse_command("/matrix create TestRoom").unwrap(),
@@ -992,6 +981,8 @@ mod tests {
                 alias: None,
             });
     }
+    #[cfg(feature = "matrix")]
+
     #[test]
     fn parse_matrix_invite() {
         assert_eq!(parse_command("/matrix invite @bob:matrix.org").unwrap(),
@@ -999,26 +990,36 @@ mod tests {
                 user_id: "@bob:matrix.org".to_owned(),
             });
     }
+    #[cfg(feature = "matrix")]
+
     #[test]
     fn parse_matrix_members_no_arg() {
         assert_eq!(parse_command("/matrix members").unwrap(),
             Command::MatrixMembers { room: None });
     }
+    #[cfg(feature = "matrix")]
+
     #[test]
     fn parse_matrix_members_with_room() {
         assert_eq!(parse_command("/matrix members #test:matrix.org").unwrap(),
             Command::MatrixMembers { room: Some("#test:matrix.org".to_owned()) });
     }
+    #[cfg(feature = "matrix")]
+
     #[test]
     fn parse_matrix_who_alias() {
         assert_eq!(parse_command("/matrix who").unwrap(),
             Command::MatrixMembers { room: None });
     }
+    #[cfg(feature = "matrix")]
+
     #[test]
     fn parse_matrix_whoami() {
         assert_eq!(parse_command("/matrix whoami").unwrap(),
             Command::MatrixWhoami);
     }
+    #[cfg(feature = "matrix")]
+
     #[test]
     fn parse_matrix_verify_user_only() {
         assert_eq!(parse_command("/matrix verify @bob:matrix.org").unwrap(),
@@ -1027,6 +1028,8 @@ mod tests {
                 device_id: None,
             });
     }
+    #[cfg(feature = "matrix")]
+
     #[test]
     fn parse_matrix_verify_full() {
         assert_eq!(parse_command("/matrix verify @bob:matrix.org DEVICEID").unwrap(),
@@ -1035,21 +1038,29 @@ mod tests {
                 device_id: Some("DEVICEID".to_owned()),
             });
     }
+    #[cfg(feature = "matrix")]
+
     #[test]
     fn parse_matrix_devices() {
         assert_eq!(parse_command("/matrix devices").unwrap(),
             Command::MatrixDevices);
     }
+    #[cfg(feature = "matrix")]
+
     #[test]
     fn parse_matrix_backfill_no_arg() {
         assert_eq!(parse_command("/matrix backfill").unwrap(),
             Command::MatrixBackfill { count: None });
     }
+    #[cfg(feature = "matrix")]
+
     #[test]
     fn parse_matrix_backfill_with_count() {
         assert_eq!(parse_command("/matrix backfill 100").unwrap(),
             Command::MatrixBackfill { count: Some(100) });
     }
+    #[cfg(feature = "matrix")]
+
     #[test]
     fn parse_matrix_react() {
         assert_eq!(parse_command("/matrix react $event123 👍").unwrap(),
@@ -1058,6 +1069,8 @@ mod tests {
                 emoji: "👍".to_owned(),
             });
     }
+    #[cfg(feature = "matrix")]
+
     #[test]
     fn parse_matrix_reply() {
         assert_eq!(parse_command("/matrix reply $event123 hello there").unwrap(),
@@ -1066,16 +1079,22 @@ mod tests {
                 body: "hello there".to_owned(),
             });
     }
+    #[cfg(feature = "matrix")]
+
     #[test]
     fn parse_matrix_unknown_subcommand() {
         assert!(parse_command("/matrix frobnicate").is_none());
     }
+    #[cfg(feature = "matrix")]
+
     #[test]
     fn parse_matrix_no_subcommand() {
         assert!(parse_command("/matrix").is_none());
     }
 
     // ─── ADC command tests ─────────────────────────────────────
+    #[cfg(feature = "adc")]
+
     #[test]
     fn parse_adc_search() {
         assert_eq!(parse_command("/adc search mp3 rock").unwrap(),
@@ -1084,14 +1103,20 @@ mod tests {
         assert_eq!(parse_command("/dc search flac").unwrap(),
             Command::AdcSearch { query: "flac".to_owned() });
     }
+    #[cfg(feature = "adc")]
+
     #[test]
     fn parse_adc_search_no_query() {
         assert!(parse_command("/adc search").is_none());
     }
+    #[cfg(feature = "adc")]
+
     #[test]
     fn parse_adc_users() {
         assert_eq!(parse_command("/adc users").unwrap(), Command::AdcUsers);
     }
+    #[cfg(feature = "adc")]
+
     #[test]
     fn parse_adc_broadcast() {
         assert_eq!(parse_command("/adc broadcast hello everyone").unwrap(),
@@ -1103,10 +1128,14 @@ mod tests {
         assert_eq!(parse_command("/dc++ hubmsg hi").unwrap(),
             Command::AdcBroadcast { body: "hi".to_owned() });
     }
+    #[cfg(feature = "adc")]
+
     #[test]
     fn parse_adc_broadcast_no_body() {
         assert!(parse_command("/adc broadcast").is_none());
     }
+    #[cfg(feature = "adc")]
+
     #[test]
     fn parse_adc_unknown() {
         assert!(parse_command("/adc frobnicate").is_none());

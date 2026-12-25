@@ -1,9 +1,9 @@
-/// Scrollback persistence -- saves/loads per-tab message history as JSONL files.
-///
-/// History files live in `~/.nirc/history/`.  Each file is named
-/// `<sanitised tab-id>.log` (e.g. `IRC_#nirc.log`).  The first line is a
-/// comment bearing the original tab id (`# tab_id: IRC:#nirc`); subsequent
-/// lines are JSON-serialised `ChatMessage` objects (one per line).
+//! Scrollback persistence -- saves/loads per-tab message history as JSONL files.
+//!
+//! History files live in `~/.nirc/history/`.  Each file is named
+//! `<sanitised tab-id>.log` (e.g. `IRC_#nirc.log`).  The first line is a
+//! comment bearing the original tab id (`# tab_id: IRC:#nirc`); subsequent
+//! lines are JSON-serialised `ChatMessage` objects (one per line).
 
 use crate::core::message::ChatMessage;
 use crate::core::protocol::ProtocolType;
@@ -20,7 +20,7 @@ fn history_dir() -> PathBuf {
 }
 
 fn sanitise(tab_id: &str) -> String {
-    tab_id.replace(':', "_").replace('/', "_").replace('\\', "_").replace('\0', "")
+    tab_id.replace([':', '/', '\\'], "_").replace('\0', "")
 }
 
 fn history_path(tab_id: &str) -> PathBuf {
@@ -60,7 +60,7 @@ pub fn load_tab(path: &std::path::Path, max_scrollback: usize) -> Option<(String
     let file = fs::File::open(path).ok()?;
     let reader = std::io::BufReader::new(file);
     let mut lines = reader.lines();
-    let header = lines.next().map(|r| r.ok()).flatten()?;
+    let header = lines.next().and_then(|r| r.ok())?;
     let tab_id = header.strip_prefix("# tab_id: ")?.to_owned();
     let mut messages: Vec<ChatMessage> = Vec::new();
     for line_result in lines {
@@ -94,14 +94,15 @@ pub fn save_all(app: &crate::core::app::App, max_scrollback: usize) {
 fn protocol_from_tag(tag: &str) -> Option<ProtocolType> {
     match tag {
         "IRC" => Some(ProtocolType::Irc),
+        #[cfg(feature = "matrix")]
         "Mtx" => Some(ProtocolType::Matrix),
+        #[cfg(feature = "adc")]
         "ADC" => Some(ProtocolType::Adc),
-        // "P2P" (BitChat) removed in 0.10.2 — old history files with this
-        // tag will be silently assigned to the Status tab.
+        #[cfg(feature = "discord")]
         "Dsc" => Some(ProtocolType::Discord),
-        "Sto" => Some(ProtocolType::Stout),
-        "Spc" => Some(ProtocolType::Spacebar),
-        "Ner" => Some(ProtocolType::Nerimity),
+        #[cfg(feature = "stoat")]
+        "Sto" => Some(ProtocolType::Stoat),
+        // Unknown tags (protocols this build lacks) load into the Status tab.
         _ => None,
     }
 }

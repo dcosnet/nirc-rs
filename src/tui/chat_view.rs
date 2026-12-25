@@ -10,7 +10,7 @@
 //! Unicode modernization:
 //! - System/notice prefix: `***` → `※ ` (U+203B REFERENCE MARK, used as a
 //!   footnote / annotation marker in CJK typography — same semantic role as
-//!   naim's `***` but no longer collides with the C comment delimiter or shell
+//!   naim's `***`, without looking like a C comment delimiter or a shell
 //!   glob).
 //! - Error prefix: `*** Error: ` → `✗ Error: ` (U+2717 BALLOT X) — keeps the
 //!   visual weight of three stars but uses a single Unicode glyph that reads
@@ -26,7 +26,7 @@
 //! All rendering uses `buf.set_string()` with explicit coordinates for
 //! character-level control.
 //!
-//! ## A4: HTML-like markup (0.1.2)
+//! ## HTML-like markup
 //!
 //! Message bodies may contain simple HTML-like markup tags that affect rendering:
 //! - `<B>...</B>` — bold
@@ -53,17 +53,23 @@ const MAX_VISIBLE: usize = 500;
 
 // ─── ChatView widget ────────────────────────────────────────────────────────
 
-pub struct ChatView {
-    messages: Vec<ChatMessage>,
+/// Chat area renderer.
+///
+/// Borrows the message slice for the lifetime of the widget and never
+/// clones it: it is drawn about 12 times a second and only read.
+pub struct ChatView<'a> {
+    messages: &'a [ChatMessage],
     palette: NaimPalette,
     highlight_nicks: HashSet<String>,
     scroll_offset: usize,
+    /// Draw the `[HH:MM:SS]` column (`appearance.show_timestamps`).
+    timestamps: bool,
 }
 
-impl ChatView {
+impl<'a> ChatView<'a> {
     /// Create from a `Theme` (alternate `Theme` API).
     pub fn new(
-        messages: &[ChatMessage],
+        messages: &'a [ChatMessage],
         theme: &Theme,
         highlight_nicks: &HashSet<String>,
         scroll_offset: usize,
@@ -74,22 +80,36 @@ impl ChatView {
 
     /// Create with the naim `NaimPalette`.
     pub fn with_palette(
-        messages: &[ChatMessage],
+        messages: &'a [ChatMessage],
         palette: &NaimPalette,
         highlight_nicks: &HashSet<String>,
         scroll_offset: usize,
     ) -> Self {
+        // Tail-truncate to MAX_VISIBLE by slicing — no clone. The slice
+        // borrows from the caller's buffer for the lifetime of the widget.
         let visible = if messages.len() > MAX_VISIBLE {
-            messages[messages.len() - MAX_VISIBLE..].to_vec()
+            &messages[messages.len() - MAX_VISIBLE..]
         } else {
-            messages.to_vec()
+            messages
         };
         Self {
             messages: visible,
             palette: palette.clone(),
             highlight_nicks: highlight_nicks.clone(),
             scroll_offset,
+            timestamps: true,
         }
+    }
+
+    /// Show or hide the timestamp column.
+    pub fn timestamps(mut self, on: bool) -> Self {
+        self.timestamps = on;
+        self
+    }
+
+    /// Width of the timestamp column (0 when hidden).
+    fn ts_width(&self) -> u16 {
+        if self.timestamps { Self::format_timestamp(&chrono::Utc::now()).len() as u16 } else { 0 }
     }
 
     /// Format timestamp as `[HH:MM:SS] ` (naim default).
@@ -140,7 +160,9 @@ impl ChatView {
         // origin_server_ts) are rendered with parentheses instead of brackets
         // and a dimmer style to visually distinguish them from local-clock
         // timestamps.
-        let (ts, ts_style) = if msg.remote_ts {
+        let (ts, ts_style) = if !self.timestamps {
+            (String::new(), NaimStyle::fg(self.palette.text_fg))
+        } else if msg.remote_ts {
             let ts_str = Self::format_remote_timestamp(&msg.timestamp);
             // Use dimmed ratatui Color values for remote timestamps — these
             // use the terminal's "bright" counterpart (indices 8–15) to
@@ -149,26 +171,21 @@ impl ChatView {
             // Protocol-to-dim-color lookup. Explicit match — no discriminant coupling.
             let dim_color = match msg.protocol {
                 ProtocolType::Irc => Color::DarkGray,
+                #[cfg(feature = "matrix")]
                 ProtocolType::Matrix => Color::Magenta,
+                #[cfg(feature = "adc")]
                 ProtocolType::Adc => Color::Blue,
+                #[cfg(feature = "discord")]
                 ProtocolType::Discord => Color::Gray,
-                ProtocolType::Stout => Color::Yellow,
-                ProtocolType::Spacebar => Color::Red,
-                ProtocolType::Nerimity => Color::Magenta,
+                #[cfg(feature = "stoat")]
+                ProtocolType::Stoat => Color::Yellow,
             };
             (ts_str, ratatui::style::Style::default().fg(dim_color))
         } else {
             let ts_str = Self::format_timestamp(&msg.timestamp);
-            // Protocol-to-timestamp-color lookup. defaults to event_fg for unknown.
-            let ts_color = match msg.protocol {
-                ProtocolType::Irc => self.palette.event_fg,
-                ProtocolType::Matrix => NaimColor::Magenta,
-                ProtocolType::Adc => NaimColor::Blue,
-                ProtocolType::Discord => NaimColor::White,
-                ProtocolType::Stout => NaimColor::Yellow,
-                ProtocolType::Spacebar => NaimColor::Red,
-                ProtocolType::Nerimity => NaimColor::BrightMagenta,
-            };
+            // IRC timestamps use the theme's event colour; other protocols
+            // use their protocol colour.
+            let ts_color = if msg.protocol == ProtocolType::Irc { self.palette.event_fg } else { msg.protocol.naim_color() };
             (ts_str, NaimStyle::bold(ts_color))
         };
         buf.set_string(area.x, y, &ts, ts_style);
@@ -189,7 +206,14 @@ impl ChatView {
                     buf.set_string(x, y, &name, name_style);
                     x += name.len() as u16;
                 } else if Self::is_channel(msg) && self.is_highlighted(msg) {
-                    // [HH:MM:SS] <Name> body  (highlighted)
+                    // [HH:MM:SS] ►<Name> body  (highlighted — nick mentioned)
+                    // The ► marker (U+25BA BLACK RIGHT-POINTING POINTER) makes
+                    // the line jump out when scanning the buffer. The nick is
+                    // bold Yellow (buddy_waiting_fg) and the body is bold too,
+                    // so the entire line reads as "important" vs normal chat.
+                    let marker_style = NaimStyle::bold(NaimColor::Red);
+                    buf.set_string(x, y, "\u{25ba}", marker_style);
+                    x += 1;
                     let name_style = NaimStyle::bold(self.palette.buddy_waiting_fg);
                     let name = format!("<{}> ", msg.sender);
                     buf.set_string(x, y, &name, name_style);
@@ -207,8 +231,12 @@ impl ChatView {
                     buf.set_string(x, y, &name, name_style);
                     x += name.len() as u16;
                 }
-                // Body
-                let body_style = NaimStyle::fg(self.palette.text_fg);
+                // Body — bold if this is a highlight message, normal otherwise.
+                let body_style = if !msg.is_own && self.is_highlighted(msg) {
+                    NaimStyle::bold(self.palette.buddy_waiting_fg)
+                } else {
+                    NaimStyle::fg(self.palette.text_fg)
+                };
                 render_body(buf, x, y, max_x, &msg.body, body_style);
             }
 
@@ -284,6 +312,29 @@ impl ChatView {
                 render_body(buf, x, y, max_x, &msg.body, body_style);
             }
 
+            // ── Security alert ──────────────────────────────────────
+            // High-visibility rendering for CTCP scans, whois notifications,
+            // and other probes. Uses REVERSE VIDEO (fg/bg swap) to make the
+            // line jump out visually against normal chat. The ⚠ prefix
+            // (U+26A0 WARNING SIGN) is already in the body from the alert
+            // router; we just style the whole line bold + reversed.
+            //
+            // Color choice: red bg + bright white fg is the highest-contrast
+            // combination available in the 8-color naim palette. This is the
+            // same scheme terminals use for critical errors, so it reads as
+            // "stop and look at this" instantly.
+            MessageKind::Alert => {
+                // Reverse-video: bg = red (event_alt_fg maps to Yellow
+                // by default, but we want Red for alerts). Use Red bg
+                // with White fg for maximum contrast.
+                let alert_style = NaimStyle::bold_pair(NaimColor::White, NaimColor::Red);
+                // Fill the entire line width with the alert background so
+                // the highlight spans the full chat area, not just the text.
+                let line_width = max_x.saturating_sub(x) as usize;
+                let padded_body = format!(" {:<width$} ", msg.body, width = line_width.saturating_sub(2));
+                buf.set_string(x, y, &padded_body, alert_style);
+            }
+
             // ── File transfer ───────────────────────────────────────
             MessageKind::FileTransfer {
                 filename,
@@ -312,7 +363,7 @@ impl ChatView {
     }
 }
 
-impl Widget for ChatView {
+impl Widget for ChatView<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let vc = area.height as usize;
         let mc = self.messages.len();
@@ -351,9 +402,8 @@ impl Widget for ChatView {
         // the indent-only width — this means the primary line's first
         // wrapped chunk may still get slightly truncated by render_body
         // if the sender prefix is long, but the wrap will continue onto
-        // the next line(s) so the full text is visible. This is a major
-        // improvement over the old "everything past the right edge is lost".
-        let ts_indent = Self::format_timestamp(&chrono::Utc::now()).len() as u16;
+        // the next line(s) so the full text is visible.
+        let ts_indent = self.ts_width();
         let wrap_width = (area.width as usize).saturating_sub(ts_indent as usize).max(1);
 
         for i in (0..=newest_idx).rev() {
@@ -409,7 +459,7 @@ impl Widget for ChatView {
             if let Some(cont_body) = &dl.cont {
                 // Continuation line: render just the body (no timestamp/sender).
                 let body_style = NaimStyle::fg(self.palette.text_fg);
-                let indent = Self::format_timestamp(&dl.msg.timestamp).len() as u16;
+                let indent = self.ts_width();
                 let max_x = area.x + area.width;
                 let start_x = area.x + indent;
                 if start_x < max_x {
@@ -722,11 +772,10 @@ fn apply_tag(tag: &str, stack: &mut Vec<Style>) {
         // we just pop the topmost entry (matching naim's lenient behavior).
         // Only pop if there's more than the base style on the stack.
         match tag_name.as_str() {
-            "B" | "I" | "U" | "R" | "FONT" => {
-                if stack.len() > 1 {
+            "B" | "I" | "U" | "R" | "FONT"
+                if stack.len() > 1 => {
                     stack.pop();
                 }
-            }
             _ => {}  // unknown close tag — ignore
         }
         return;
@@ -766,12 +815,10 @@ fn parse_font_color(name: &str) -> Option<String> {
     let idx = lower.find(key)?;
     let after = &name[idx + key.len()..];
     let after = after.trim_start();
-    if after.starts_with('"') {
-        let end = after[1..].find('"')?;
-        Some(after[1..1 + end].to_owned())
-    } else if after.starts_with('\'') {
-        let end = after[1..].find('\'')?;
-        Some(after[1..1 + end].to_owned())
+    if let Some(quoted) = after.strip_prefix('"').or_else(|| after.strip_prefix('\'')) {
+        let quote = after.as_bytes()[0] as char;
+        let end = quoted.find(quote)?;
+        Some(quoted[..end].to_owned())
     } else {
         // Unquoted value — take up to next whitespace
         let end = after.find(char::is_whitespace).unwrap_or(after.len());
@@ -782,12 +829,9 @@ fn parse_font_color(name: &str) -> Option<String> {
 /// Parse a `#RRGGBB` hex color into the nearest `NaimColor` (8-color approximation).
 /// Returns None if the string isn't a valid `#RRGGBB`.
 ///
-/// Uses byte-based hex parsing instead of `&s[0..2]` / `&s[2..4]` / `&s[4..6]`
-/// slicing. The old str-slicing approach panicked on multi-byte UTF-8 chars
-/// at a slice boundary (e.g. `<FONT COLOR="#aébcd">` where `é` is 2 bytes).
-/// Since this runs inside the main draw closure, such a panic would crash the
-/// whole TUI app the moment a user's own message (or a paste) contained such
-/// a tag.
+/// Parses bytes, not `&s[0..2]`-style string slices: a slice that cuts a
+/// multi-byte character (`<FONT COLOR="#aébcd">`) would panic, and this runs
+/// inside the draw closure, so it must never panic on user text.
 fn parse_hex_color(s: &str) -> Option<NaimColor> {
     let s = s.strip_prefix('#')?;
     let bytes = s.as_bytes();
@@ -980,45 +1024,3 @@ mod markup_tests {
 //
 // This function is retained because `main.rs` currently calls it. When the
 // main loop is migrated to use `WinlistWidget`, this can be removed.
-
-/// Render a horizontal tab bar (horizontal style, non-naim).
-#[allow(deprecated)]
-pub fn render_tab_bar(
-    area: Rect,
-    buf: &mut Buffer,
-    tabs: &[crate::core::app::Tab],
-    active_idx: usize,
-    theme: &Theme,
-) {
-    if tabs.is_empty() {
-        return;
-    }
-    let avail = (area.width as usize).saturating_sub(2);
-    let tw = (avail / tabs.len()).max(3).min(20) as u16;
-    let mut x = area.x;
-    for (i, tab) in tabs.iter().enumerate() {
-        let style = if i == active_idx {
-            Style::default()
-                .fg(theme.tab_active_fg)
-                .bg(theme.tab_active_bg)
-                .bold()
-        } else {
-            Style::default()
-                .fg(theme.tab_inactive_fg)
-                .bg(theme.bg)
-        };
-        let title: String = tab
-            .title
-            .chars()
-            .take((tw as usize).saturating_sub(1))
-            .collect();
-        let d: String = if tab.unread_count() > 0 {
-            format!("{}{}", title, tab.unread_count())
-        } else {
-            title
-        };
-        let d: String = d.chars().take(tw as usize).collect();
-        buf.set_string(x, area.y, &d, style);
-        x += tw;
-    }
-}

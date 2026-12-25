@@ -1,448 +1,293 @@
-.\" nirc-rs 
-.\" Copyright (C) 2025 Jeremy Anderson
+.\" nirc-rs
+.\" Copyright (C) 2025-2026 Jeremy Anderson
 .\" SPDX-License-Identifier: GPL-3.0-or-later
-.TH NIRC 1 "2026-07-29" "nirc-rs 0.10.2" "User Commands"
+.TH NIRC 1 "2026-12-25" "nirc-rs 0.11.0" "User Commands"
 .SH NAME
-nirc \- multi-protocol terminal chat client (IRC, Matrix, ADC/DC++, Discord, Stout, Spacebar, Nerimity)
+nirc-rs \- multi-protocol terminal chat client (IRC, Matrix, ADC/DC++, Discord, Stoat)
 .SH SYNOPSIS
-.B nirc
-[\fIOPTIONS\fR]
+.B nirc-rs
 .SH DESCRIPTION
-.B nirc
-is a terminal-based chat client built on the ratatui TUI framework.  It
-connects simultaneously to multiple chat protocols through a unified
-interface.  All configuration is stored in
-.IR ~/.nirc/config.toml .
+.B nirc-rs
+is a terminal chat client built on ratatui.  It keeps connections to
+several chat protocols open at once, each channel, room or private
+conversation in its own window, laid out the way naim was: a status bar on
+top, the chat area, an input bar below and a window list on the right.
+It takes no command-line options; everything is set in the configuration
+file or with commands typed into the input bar.
 .PP
-Supported protocols:
+Supported protocols (each a cargo feature, all built by default):
 .TP
-IRC
-Full command set, TLS, SASL, IRCv3 capabilities (server-time, batch,
-account-notify, extended-join), ISUPPORT parsing, auto-reconnect.
+.B IRC
+TLS, SASL PLAIN and EXTERNAL, IRCv3 tags and server-time, away-notify,
+ISUPPORT, CTCP, operator commands, automatic reconnect, and file transfers
+over DCC SEND.
 .TP
-Matrix (0.2.0+)
-E2EE via megolm, SSO/OIDC login, SAS emoji verification, message
-reactions, device management, token persistence for session resume.
+.B Matrix
+Password, access-token or SSO login; Megolm end-to-end encryption; SAS
+device verification; rooms, invites, members and replies; session resume.
 .TP
-ADC/DC++ (0.4.0+)
-Hub chat, file search, user listing, BINF self-announcement, HPAS
-password authentication, keepalive, broadcast messages, C-C file
-transfer.
+.B ADC/DC++
+Hub login with a persistent client identity and hub passwords, broadcast
+and private chat, user list, search, and downloads from active peers.
 .TP
-Revolt/Stoat (0.5.0+)
-REST + JSON WebSocket client with email/password or bot-token auth,
-server join/leave, member listing, session token persistence.
+.B Discord
+Bot accounts over the gateway WebSocket and REST API: guild channels,
+direct messages, invites, members.
 .TP
-Discord / Stout / Spacebar / Nerimity (0.6.0+)
-REST + WebSocket clients for Discord-API-compatible and custom platforms.
-.PP
-Note: BitChat P2P support was withdrawn in 0.10.2 pending clarity on
-Jack Dorsey's BitChat project and the India courts situation.
-See
-.I NOTICES.md
-for the full rationale.
-.SH OPTIONS
-.TP
-.B \-h, \-\-help
-Print usage information.
-.TP
-.B \-V, \-\-version
-Print version.
-.TP
-.B \-c, \-\-config <path>
-Use an alternate configuration file.
+.B Stoat
+Bot or user session tokens: servers, channels and direct messages, edits,
+invites, members.
 .SH KEY BINDINGS
 .TP
-.B Tab
-Next tab (with unread).
+.B Enter
+Send the line.
 .TP
-.B Shift+Tab
-Previous tab.
+.B Tab ", " Shift+Tab
+Complete a nick or command; on an empty line, next or previous window.
 .TP
-.B Alt+1 \- Alt+9
-Jump to tab 1\(en9.
+.B Home ", " End
+Previous / next window.
 .TP
-.B Alt+N
-New tab.
+.B Ctrl\-N
+Next window, in the order windows were opened.
 .TP
-.B Alt+W
-Close current tab.
+.B Ctrl\-B
+Previously active window.
 .TP
-.B Alt+L
-Toggle winlist visibility.
+.B Ctrl\-P ", " Ctrl\-A
+Previous buffer / next active buffer.
+.TP
+.B Ctrl\-Z
+Cycle through highlights.
+.TP
+.B Ctrl\-W ", " Ctrl\-K ", " Ctrl\-U
+Delete the word before the cursor / to the end of the line / the whole line.
+.TP
+.B Ctrl\-L
+Clear the window.
+.TP
+.B Ctrl\-V
+Toggle join, part and quit notices.
+.TP
+.B Ctrl\-C
+Quit.
+.TP
+.B PgUp ", " PgDn ", " Insert
+Scroll; PgUp holds the view, Insert returns to the bottom.
+.TP
+.B Up ", " Down
+Command history of the window.
 .TP
 .B F1
-Debug console.
+Menu bar (File, Edit, View, Connect, Help).  View holds Redraw Screen and
+the Debug Console.
 .TP
-.B Ctrl+L
-Clear current tab.
-.TP
-.B PageUp / PageDown
-Scroll chat backlog.
+.B F4
+Window list: auto, visible, hidden.
+.PP
+Other Ctrl keys do nothing unless bound with
+.BR /bind .
 .SH COMMANDS
-Commands are entered in the input bar prefixed with a slash (\fB/\fR).
-Messages without a leading slash are sent to the current tab's channel
-or peer.
+A line starting with
+.B //
+is sent as text with one slash removed.  An unknown command goes to a
+plugin command of that name, or is reported; it is never sent as chat.
 .SS Connection
 .TP
-.B /connect <protocol> <server>
-Connect to a server.
-.I Protocol
-is one of
-.BR irc ,
-.BR matrix ,
-.BR adc ,
-.BR dc ,
-.BR discord ,
-.BR stout ,
-.BR spacebar ,
-.BR nerimity ,
-.BR revolt .
-(BitChat was removed in 0.10.2 — see NOTICES.md.)
+.BI /connect " protocol name|address"
+Connect to a configured server, or to an address.
 .TP
-.B /disconnect [protocol]
-Disconnect from a specific protocol, or all.
+.BI /disconnect " [protocol]"
+Close the connections of that protocol, or all.
 .TP
-.B /newconn [label] [protocol]
-Open a new connection dialog.
+.BI /newconn " [label] [protocol]"
+New connection context.
 .TP
-.B /server [server] [port]
-Switch servers on the current connection.
+.BI /server " [server] [port]"
+Change the server address.
 .TP
-.B /quit [reason]
-Disconnect from all protocols and exit.
-.SS Messaging
+.BI /quit " [reason]"
+Disconnect and exit.
+.SS Messages and channels
 .TP
-.B /msg <target> <text>
-Send a private message.
+.BI /join " channel" ", " /part " [channel]"
+Join or leave.
 .TP
-.B /me <action>
-Send an action (/me) to the current channel.
+.BI /msg " target text" ", " /dm " nick [text]" ", " /query " name"
+Private messages.
 .TP
-.B /say <text>
-Send text to the current window.
+.BI /me " text"
+Action, on the protocol that owns the window.
 .TP
-.B /notice <target> <text>
-Send a notice.
+.BI /notice " target text" ", " /ctcp " target [request]"
+IRC notice and CTCP.
 .TP
-.B /ctcp <target> [request] [message]
-Send a CTCP query.
+.BR /names ", " /topic ", " /who ", " /whois ", " /list
+Channel and user queries.
 .TP
-.B /raw <line>
-.B /quote <line>
-Send a raw IRC protocol line.
-.SS Channels
+.BR /op ", " /deop ", " /kick ", " /invite ", " /mode
+Channel operations.
 .TP
-.B /join <channel>
-Join a channel or room.
+.BR /nick ", " /away ", " /ignore ", " /unblock ", " /watch
+Your identity, ignore list, online notification.
 .TP
-.B /part [channel]
-Leave the current (or specified) channel.
+.BR /oper ", " /kill ", " /kline ", " /unkline ", " /wallops ", " /raw
+IRC operator commands and raw lines.
+.SS Windows
 .TP
-.B /names [channel]
-List users in the current (or specified) channel.
+.BI /jump " [target]" ", " /jumpback
+Switch windows.
 .TP
-.B /topic [channel] [topic]
-View or set the channel topic.
+.BI /win " [N|list|new|close|name]"
+Window management.
 .TP
-.B /invite <nick> [channel]
-Invite a user to a channel.
+.BI /winlist " [auto|visible|hidden]"
+Window list visibility.
 .TP
-.B /list [channel]
-List available channels.
+.BR /close ", " /clear ", " /clearall
+Close or clear windows.
+.SS File transfers
 .TP
-.B /who [target]
-List users matching a target.
+.BI /sendfile " nick path" ", " /xfer " irc nick path"
+Offer a file over IRC DCC SEND.  The peer has 120 seconds to connect.
 .TP
-.B /whois <target>
-Get information about a user.
-.SS Channel Operations (IRC)
+.BI /acceptfile " id [folder]"
+Accept an incoming offer.
 .TP
-.B /op <nick>
-Give channel operator status.
+.B /transfers
+List transfers.
+.SS Protocol commands
 .TP
-.B /deop <nick>
-Remove channel operator status.
+.BI /matrix " login|logout|create|invite|members|whoami|devices|verify|verify\-confirm|verify\-cancel|reply"
+Matrix account, room and device commands.
 .TP
-.B /kick <nick> [reason]
-Kick a user from the channel.
+.BI /adc " search query" ", " "users" ", " "broadcast text" ", " "get sid path"
+ADC hub commands.
 .TP
-.B /mode <target> <mode> [params]
-Set channel or user mode.
-.SS Operator Commands (IRC)
+.BI /discord " join invite" ", " "leave guild" ", " "members guild" ", " servers
+Discord.
 .TP
-.B /oper <name> <password>
-Become an IRC operator.
+.BI /stoat " join invite" ", " "leave server" ", " "members server" ", " servers
+Stoat.
+.SS Vault
 .TP
-.B /kill <nick> [reason]
-Force-disconnect a user from the server.
+.BI /vault " create|unlock|lock|add|remove|list"
+Encrypted credential vault.
+.SS Scripting
 .TP
-.B /kline <mask> [duration] [reason]
-Set a K-line ban.
+.BI /set " [var] [value]" ", " /get " var"
+Variables, expanded as $name or ${name}.
 .TP
-.B /unkline <mask>
-Remove a K-line ban.
+.BI /alias " [name] [command]" ", " /unalias " name"
+Command templates using $1, $2 and $*.
 .TP
-.B /wallops <message>
-Send a message to all operators.
-.SS User Settings
+.BI /bind " [key] [command]" ", " /unbind " key"
+Key bindings; a bound key runs before the built-in one.
 .TP
-.B /nick <newnick>
-Change your nickname.
+.BI /eval " text" ", " /source " file"
+Run expanded text, or a file of commands.
+.SS Other
 .TP
-.B /away [message]
-Set or clear away status.
+.BR /save ", " /load ", " /help ", " /version ", " /info
+Configuration and information.
 .TP
-.B /ignore [target]
-Toggle ignore on a user (no argument lists ignored users).
+.BR /plugins ", " /plugin\-load ", " /plugin\-unload ", " /plugin\-enable ", " /plugin\-disable
+Plugins.
 .TP
-.B /unblock <target>
-Remove a user from the ignore list.
-.SS File Transfers
-.TP
-.B /sendfile <target> <path>
-Send a file to a user.
-.TP
-.B /acceptfile <transfer_id> <save_path>
-Accept an incoming file transfer.
-.TP
-.B /listtransfers
-Toggle the file transfer panel.
-.SS Matrix Protocol
-.TP
-.B /matrix login [user_id] <password>
-Password login to the current homeserver.
-.TP
-.B /matrix logout
-Log out and clear local crypto state.
-.TP
-.B /matrix create <name> [alias]
-Create a new room.
-.TP
-.B /matrix invite <user_id>
-Invite a user to the current room.
-.TP
-.B /matrix members [room]
-List room members.
-.TP
-.B /matrix whoami
-Show current user ID and device ID.
-.TP
-.B /matrix devices
-List our own devices.
-.TP
-.B /matrix verify <user_id> [device_id]
-Start SAS emoji verification.
-.TP
-.B /matrix verify-confirm
-Confirm a pending SAS verification.
-.TP
-.B /matrix verify-cancel
-Cancel a pending SAS verification.
-.TP
-.B /matrix react <event_id> <emoji>
-React to a message.
-.TP
-.B /matrix reply <event_id> <text>
-Reply to a specific event.
-.TP
-.B /matrix backfill [count]
-Backfill messages (default: 50).
-.SS ADC/DC++ Protocol
-.TP
-.B /adc search <query>
-Search the hub for files.
-.TP
-.B /adc users
-List users on the hub.
-.TP
-.B /adc broadcast <message>
-.B /dc bcast <message>
-Send a broadcast message to the hub.
-.TP
-.B /adc get <sid> <path>
-.B /adc dl <sid> <path>
-Download a file from a user.
-.SS Revolt Protocol
-.TP
-.B /revolt join <invite>
-Join a server by invite code.
-.TP
-.B /revolt leave <server_id>
-Leave a server.
-.TP
-.B /revolt members <server_id>
-List server members.
-.SS BitChat P2P \(em Removed in 0.10.2
-BitChat support was withdrawn pending clarity on Jack Dorsey's BitChat
-project and the India courts situation. See
-.I NOTICES.md
-for the full rationale. Existing config entries with
-.B protocol = "bitchat"
-are silently ignored at load time.
-.SS Window Management
-.TP
-.B /win [N]
-Switch to window N, or list all windows.
-.TP
-.B /win list
-List all windows.
-.TP
-.B /win new
-Create a new empty window.
-.TP
-.B /win close [name]
-Close a window.
-.TP
-.B /win name <newname>
-Rename the current window.
-.TP
-.B /jump [target]
-Jump to a named window or next unread.
-.TP
-.B /jumpback
-Return to the previous window.
-.TP
-.B /close [target]
-Close a window or part a channel.
-.TP
-.B /open <name>
-Open a query window.
-.TP
-.B /winlist [HIDDEN|VISIBLE|AUTO]
-Toggle winlist visibility.
-.SS Utilities
-.TP
-.B /set <var> [value]
-Set a user variable (empty value clears it).
-.TP
-.B /get <var>
-Print a user variable's value.
-.TP
-.B /alias <name> <command...>
-Define an alias.  Supports $1, $2, $* expansion.
-.TP
-.B /unalias <name>
-Remove an alias.
-.TP
-.B /bind <key> <command...>
-Bind a key to a command (e.g. ^R, M-Tab, F5).
-.TP
-.B /unbind <key>
-Remove a key binding.
-.TP
-.B /eval <text...>
-Expand $vars and re-evaluate as a command.
-.TP
-.B /source <file>
-Load and execute a file of commands.
-.TP
-.B /echo <text>
-Display text without sending it.
-.TP
-.B /clear
-Clear the current tab.
-.TP
-.B /clearall
-Clear all tabs.
-.TP
-.B /save
-Save the current configuration.
-.TP
-.B /load [path]
-Reload configuration from disk. With no argument, reloads from the
-default config location
-.RI ( ~/.nirc/config.toml ).
-With a path argument, reloads from that file instead; the path supports
-.B ~
-expansion. Useful for picking up manual edits to the config file
-without restarting the client, or for switching between config
-profiles. On success, the theme, palette, nickname, and server
-presets are re-applied live; on failure (file missing or malformed)
-the current config is left untouched and an error is shown in the
-Status tab. Pairs naturally with
-.B /save
-\(en edit the file in your editor, then
-.B /load
-to pick up the changes.
-.TP
-.B /help
-Show command reference.
+.BR /url ", " /video ", " /image
+Open a link in the desktop's browser, video player or image viewer.
 .SH CONFIGURATION
-The configuration file is read from
-.IR ~/.nirc/config.toml .
-If absent, sensible defaults are used.  Example:
+The configuration file is TOML.  It is re-read when it changes on disk and
+written by
+.BR /save .
+A minimal example:
 .PP
 .nf
 [global]
-nickname = "myname"
-realname = "My Real Name"
-.fi
-.PP
-.nf
+nickname = "yournick"
+auto_connect = ["libera"]
+
 [[servers]]
 name = "libera"
-protocol = "irc"
-address = "irc.libera.chat"
-port = 6697
+protocol = "irc"        # irc | matrix | adc | discord | stoat
+address = "irc.libera.chat:6697"
 tls = true
-sasl = true
-password = "hunter2"
-.fi
-.PP
-.nf
-[[servers]]
-name = "matrix"
-protocol = "matrix"
-address = "https://matrix.org"
-auto_join = ["#nirc:matrix.org"]
+auto_join = ["#nirc"]
+
 [servers.extra]
-user_id = "@alice:matrix.org"
-password = "hunter2"
+sasl_mechanism = "plain"
+sasl_username = "account"
+sasl_password = "password"
+
+[appearance]
+theme = "default"
+
+[transfers]
+download_dir = "~/Downloads"
+auto_accept_from = []
 .fi
 .PP
-.nf
-# BitChat server entries are no longer accepted (removed in 0.10.2).
-# Any [[servers]] block with protocol = "bitchat" is silently ignored.
-# See NOTICES.md for the rationale.
-.fi
+Protocol settings in
+.BR [servers.extra] :
+.B dcc_ip
+(IRC, address put in DCC offers);
+.BR user_id ", " password ", " sso ", " access_token ", " device_name
+(Matrix);
+.B bot_token
+(Discord);
+.BR bot_token " or " session_token ", " api_base
+(Stoat);
+.B description
+(ADC; the hub password is the entry's
+.BR password ).
 .SH FILES
 .TP
-.I ~/.nirc/config.toml
-User configuration.
-.TP
-.I ~/.nirc/matrix_tokens.json
-Persisted Matrix access tokens.
-.TP
-.I ~/.nirc/revolt_tokens.json
-Persisted Revolt session tokens.
+.I ~/.config/nirc/config.toml
+Configuration.
 .TP
 .I ~/.nirc/vault.json
-Encrypted identity vault.
+Encrypted identity vault (AES-256-GCM, Argon2id key).
+.TP
+.I ~/.nirc/matrix_tokens.json
+Matrix sessions for resume.
+.TP
+.I ~/.nirc/adc.pid
+ADC private ID; the client ID hubs see is derived from it.
+.TP
+.I ~/.nirc/history/
+Saved scrollback per window.
 .TP
 .I ~/.nirc/plugins/
-Dynamic plugin directory (libnirc_*.so / *.dylib).
+Plugins (libnirc_*.so, *.dylib), each exporting
+.BR nirc_plugin_create .
+.TP
+.I ~/.local/share/nirc/logs/
+Chat logs, one file per window, rotated at 10 MiB.
+.TP
+.I ~/.local/share/nirc/matrix/
+Matrix encryption store (SQLite).
 .SH THEMES
-Four built-in themes are available:
-.BR default ,
-.BR solarized ,
-.BR gruvbox ,
-.BR dracula .
-Set via
+Built-in themes:
+.BR default ", " solarized ", " gruvbox ", " dracula .
+Set
 .B theme
-in the configuration file under
-.BR [appearance] .
-Custom color overrides are also supported.
+under
+.BR [appearance] ;
+single colours can be overridden under
+.BR [appearance.custom_colors] .
 .SH ENVIRONMENT
 .TP
-.B NIRC_CONFIG
-Override the default configuration path.
+.BR XDG_CONFIG_HOME ", " XDG_DATA_HOME
+Base folders for the configuration file and for logs and Matrix data.
+.TP
+.BR LANG ", " LC_ALL
+When either is not a UTF\-8 locale, nirc-rs sets it to C.UTF\-8 for itself.
 .SH SEE ALSO
 .BR irssi (1),
-.BR weechat (1),
-.BR matrix-org/matrix-nio (7)
+.BR weechat (1)
+.PP
+README.md and QUICKSTART.md in the source tree.
 .SH AUTHOR
 Jeremy Anderson <noreply@dcos.net>
 .SH BUGS
-Report bugs at
-.IR https://git.dcos.net/dcosnet/nirc-rs/issues .
+Report bugs at https://git.dcos.net/dcosnet/nirc-rs

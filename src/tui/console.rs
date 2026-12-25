@@ -9,7 +9,7 @@
 //!   enum has no `Black` variant. `Clear` maps to `Color::Reset`, which the
 //!   foundation module's own docstring identifies as "Terminal default / Black
 //!   (color index 0)" and which `NaimColor::from_name("black")` returns. So
-//!   `Clear` is the canonical "black" in this palette system. All five
+//!   `Clear` is the standard "black" in this palette system. All five
 //!   `NaimColor::Black` references in the spec are rendered as `NaimColor::Clear`
 //!   here. The visual result on a normal terminal is a black/default background,
 //!   which is what the overlay wants.
@@ -81,14 +81,6 @@ impl ConsoleBuffer {
         g.iter().skip(start).cloned().collect()
     }
 
-    pub fn clear(&self) {
-        let mut g = match self.inner.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        g.clear();
-    }
-
     pub fn len(&self) -> usize {
         let g = match self.inner.lock() {
             Ok(guard) => guard,
@@ -97,7 +89,6 @@ impl ConsoleBuffer {
         g.len()
     }
 
-    pub fn is_empty(&self) -> bool { self.len() == 0 }
 }
 
 impl Default for ConsoleBuffer { fn default() -> Self { Self::new() } }
@@ -194,6 +185,7 @@ impl ConsoleAnim {
         }
     }
 
+    #[cfg(test)]
     /// Start showing the console (from hidden or already animating).
     pub fn show(self) -> Self {
         match self {

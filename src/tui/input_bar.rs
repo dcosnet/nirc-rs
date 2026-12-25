@@ -8,7 +8,7 @@
 //! switch connections, Ctrl-* for editing shortcuts, F-keys for toggles.
 
 use crate::core::app::App;
-use crate::core::command::{parse_command, Command};
+use crate::core::command::Command;
 use crate::tui::foundation::{NaimColor, NaimPalette, NaimStyle, Theme};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::prelude::*;
@@ -33,7 +33,7 @@ pub enum InputAction {
     NextWindow,
     /// Switch to the previous window/tab (naim: Home key).
     PrevWindow,
-    /// Jump to the next window that has unread/priority messages (Ctrl-N).
+    /// Jump to the next window in creation order (Ctrl-N).
     JumpUnread,
     /// Jump back to the previously active window (Ctrl-B).
     JumpBack,
@@ -81,14 +81,10 @@ pub enum InputAction {
 /// - A single character by itself (e.g. "a") — plain keypress
 pub fn parse_key_binding(name: &str) -> Option<KeyEvent> {
     let name = name.trim().to_lowercase();
-    let (modifiers_str, key_name) = {
-        // Check for modifier prefixes
-        let parts: Vec<&str> = name.splitn(2, '-').collect();
-        if parts.len() == 2 {
-            (Some(parts[0]), parts[1])
-        } else {
-            (None, parts[0])
-        }
+    // Modifiers are everything before the last '-', e.g. "ctrl-alt-x".
+    let (modifiers_str, key_name) = match name.rsplit_once('-') {
+        Some((mods, key)) if !mods.is_empty() && !key.is_empty() => (Some(mods), key),
+        _ => (None, name.as_str()),
     };
 
     let mut modifiers = KeyModifiers::NONE;
@@ -129,7 +125,7 @@ pub fn parse_key_binding(name: &str) -> Option<KeyEvent> {
             // Check for function keys: f1..f20
             if let Some(num_str) = key_name.strip_prefix('f') {
                 if let Ok(num) = num_str.parse::<u8>() {
-                    if num >= 1 && num <= 20 {
+                    if (1..=20).contains(&num) {
                         KeyCode::F(num)
                     } else {
                         return None;
@@ -217,14 +213,9 @@ pub fn handle_input_key(key: KeyEvent, app: &mut App, custom_bindings: Option<&H
             if input.is_empty() {
                 return InputAction::None;
             }
-            if let Some(cmd) = parse_command(&input) {
-                if matches!(&cmd, Command::Quit { .. }) {
-                    return InputAction::Quit;
-                }
-                InputAction::Command(cmd)
-            } else {
-                InputAction::SendMessage(input)
-            }
+            // Every line goes through the caller's alias and `$var`
+            // expansion before it is parsed as a command or sent.
+            InputAction::SendMessage(input)
         }
 
         // ── Window / connection navigation (naim bindings) ────────────
@@ -251,7 +242,10 @@ pub fn handle_input_key(key: KeyEvent, app: &mut App, custom_bindings: Option<&H
         }
 
         // ── Control key combinations ──────────────────────────────────
-        KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::CONTROL) => {
+        // Ctrl+Alt is how terminals report AltGr; those keys type their
+        // character and fall through to plain input below.
+        KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT) => {
             match c {
                 'c' => InputAction::Quit,
                 'l' => InputAction::Command(Command::Clear),
@@ -261,10 +255,11 @@ pub fn handle_input_key(key: KeyEvent, app: &mut App, custom_bindings: Option<&H
                 'a' => InputAction::NextActiveBuffer,
                 'z' => InputAction::HighlightCycle,
                 'v' => InputAction::ToggleJoinQuit,
-                _ => {
-                    app.insert_char(c);
-                    InputAction::None
-                }
+                'w' => { delete_word_before_cursor(app); InputAction::None }
+                'k' => { kill_to_eol(app); InputAction::None }
+                'u' => { kill_line(app); InputAction::None }
+                // Unbound Ctrl keys do nothing (never type the bare letter).
+                _ => InputAction::None,
             }
         }
 
@@ -279,9 +274,6 @@ pub fn handle_input_key(key: KeyEvent, app: &mut App, custom_bindings: Option<&H
             app.backspace();
             InputAction::None
         }
-
-        // Note: Delete now maps to DeleteChar (above).
-        // Original naim NextConnection behavior is not available.
 
         KeyCode::Left => {
             app.move_cursor_left();
@@ -307,31 +299,28 @@ pub fn handle_input_key(key: KeyEvent, app: &mut App, custom_bindings: Option<&H
     }
 }
 
-/// Delete the word before the cursor (Ctrl-W).
+/// Delete the word before the cursor (Ctrl-W): any spaces just before the
+/// cursor, then the word before them.
 fn delete_word_before_cursor(app: &mut App) {
     let tab = app.active_tab_mut();
-    if tab.input_cursor == 0 {
-        return;
-    }
-    // Find the start of the word before cursor.
-    let before: String = tab.input[..tab.input_cursor].to_owned();
+    let before = &tab.input[..tab.input_cursor];
     let trimmed = before.trim_end();
-    if let Some((_pos, _)) = trimmed.char_indices().next_back() {
-        // Delete from after this character to cursor.
-        let word_end = trimmed.len();
-        tab.input.replace_range(word_end..tab.input_cursor, "");
-        tab.input_cursor = word_end;
-    } else {
-        // Everything before cursor is whitespace; delete it.
-        tab.input.replace_range(0..tab.input_cursor, "");
-        tab.input_cursor = 0;
-    }
+    let start = trimmed.rfind(char::is_whitespace).map(|i| i + trimmed[i..].chars().next().map_or(1, char::len_utf8)).unwrap_or(0);
+    tab.input.replace_range(start..tab.input_cursor, "");
+    tab.input_cursor = start;
 }
 
 /// Delete from cursor to end of line (Ctrl-K).
 fn kill_to_eol(app: &mut App) {
     let tab = app.active_tab_mut();
     tab.input.truncate(tab.input_cursor);
+}
+
+/// Clear the whole input line (Ctrl-U).
+fn kill_line(app: &mut App) {
+    let tab = app.active_tab_mut();
+    tab.input.clear();
+    tab.input_cursor = 0;
 }
 
 // ─── Naim-style input bar rendering ─────────────────────────────────────────
@@ -392,7 +381,7 @@ pub fn render_input_bar_naim(area: Rect, buf: &mut Buffer, app: &App, palette: &
     if display_cursor < visible_len {
         // There is a character at the cursor position: render it reversed.
         if let Some(ch) = visible_chars.chars().nth(display_cursor) {
-            buf.set_string(area.x + display_cursor as u16, area.y, &ch.to_string(), cursor_style);
+            buf.set_string(area.x + display_cursor as u16, area.y, ch.to_string(), cursor_style);
         }
     } else if display_cursor < w {
         // At end of line: render one inverted space as cursor indicator.
@@ -423,7 +412,7 @@ fn compute_scroll_offset(input_char_count: usize, cursor_char_idx: usize, width:
     }
     let off = w + w10 * ((cursor_char_idx - w) / w10) - 10;
     // Clamp so we never scroll past the end of input.
-    off.min(input_char_count.saturating_sub(1)).max(0)
+    off.min(input_char_count.saturating_sub(1))
 }
 
 /// Unicode separator used between status bar fields (light vertical bar).
@@ -465,7 +454,7 @@ fn fmt_uptime(since: Option<std::time::Instant>) -> String {
 ///
 /// When disconnected, the connection field becomes `\u{25CB} Offline`.
 ///
-/// **Top-right corner (0.10.1):** when transfers are active, the static
+/// **Top-right corner:** when transfers are active, the static
 /// `nirc` label in the top-right is replaced with a live bandwidth monitor
 /// showing aggregate download/upload rates and the most-active file's
 /// progress. When no transfers are active, the `nirc` label is shown as
@@ -476,17 +465,17 @@ fn fmt_uptime(since: Option<std::time::Instant>) -> String {
 /// — but drops the lag/idle brackets (we don't track them yet) and uses
 /// Unicode `\u{2502}` separators in place of naim's bare spaces, plus a
 /// `\u{25CF}`/`\u{25CB}` connection dot for at-a-glance online/offline state.
+/// Session facts shown on the top status bar besides the tab itself.
+pub struct TopBarInfo<'a> {
+    pub connected: &'a [crate::core::protocol::ProtocolType],
+    pub online_since: Option<std::time::Instant>,
+    pub active_transfer_count: usize,
+    pub xfer_summary: Option<&'a crate::transfer::TransferSummary>,
+}
+
 #[allow(unused_assignments)]
-pub fn render_top_status_bar_naim(
-    area: Rect,
-    buf: &mut Buffer,
-    app: &App,
-    palette: &NaimPalette,
-    connected: &[crate::core::protocol::ProtocolType],
-    online_since: Option<std::time::Instant>,
-    active_transfer_count: usize,
-    xfer_summary: Option<&crate::transfer::TransferSummary>,
-) {
+pub fn render_top_status_bar_naim(area: Rect, buf: &mut Buffer, app: &App, palette: &NaimPalette, info: &TopBarInfo<'_>) {
+    let TopBarInfo { connected, online_since, active_transfer_count, xfer_summary } = *info;
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -555,12 +544,12 @@ pub fn render_top_status_bar_naim(
         (DOT_ONLINE, format!("{names} [Up {up}]"), palette.buddy_fg)
     };
     let dot_style = NaimStyle::pair(conn_color, palette.statusbar_bg);
-    if x + 1 <= max_x {
+    if x < max_x {
         buf.set_string(x, area.y, dot, dot_style);
         x += 1;
     }
     // small gap between dot and label
-    if x + 1 <= max_x {
+    if x < max_x {
         buf.set_string(x, area.y, " ", bg_style);
         x += 1;
     }
@@ -773,18 +762,52 @@ pub fn render_status_bar(
 
 /// Render the TOP status bar using the `Theme` struct.
 /// Delegates to the naim palette rendering after converting.
-/// Carries the same extra context (online_since, transfer count, transfer
-/// summary) as the naim-palette version.
-pub fn render_top_status_bar(
-    area: Rect,
-    buf: &mut Buffer,
-    app: &App,
-    theme: &Theme,
-    connected: &[crate::core::protocol::ProtocolType],
-    online_since: Option<std::time::Instant>,
-    active_transfer_count: usize,
-    xfer_summary: Option<&crate::transfer::TransferSummary>,
-) {
+pub fn render_top_status_bar(area: Rect, buf: &mut Buffer, app: &App, theme: &Theme, info: &TopBarInfo<'_>) {
     let palette = NaimPalette::from_theme(theme);
-    render_top_status_bar_naim(area, buf, app, &palette, connected, online_since, active_transfer_count, xfer_summary);
+    render_top_status_bar_naim(area, buf, app, &palette, info);
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyEvent, KeyModifiers};
+
+    fn typed(text: &str) -> App {
+        let mut app = App::new("me".into());
+        app.ensure_tab(crate::core::protocol::ProtocolType::Irc, "Status", "Status", true);
+        text.chars().for_each(|c| app.insert_char(c));
+        app
+    }
+
+    #[test]
+    fn ctrl_w_deletes_previous_word() {
+        let mut app = typed("hello big  world  ");
+        handle_input_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL), &mut app, None);
+        assert_eq!(app.active_tab().input, "hello big  ");
+        handle_input_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL), &mut app, None);
+        assert_eq!(app.active_tab().input, "hello ");
+        let mut one = typed("héllo");
+        delete_word_before_cursor(&mut one);
+        assert_eq!((one.active_tab().input.as_str(), one.active_tab().input_cursor), ("", 0));
+    }
+
+    #[test]
+    fn ctrl_k_kills_to_end() {
+        let mut app = typed("abcdef");
+        app.move_cursor_left();
+        app.move_cursor_left();
+        handle_input_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL), &mut app, None);
+        assert_eq!(app.active_tab().input, "abcd");
+    }
+
+    #[test]
+    fn ctrl_u_clears_and_unbound_ctrl_types_nothing() {
+        let mut app = typed("abc");
+        handle_input_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL), &mut app, None);
+        assert_eq!(app.active_tab().input, "abc");
+        handle_input_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL), &mut app, None);
+        assert_eq!((app.active_tab().input.as_str(), app.active_tab().input_cursor), ("", 0));
+        // AltGr arrives as Ctrl+Alt with the composed character.
+        handle_input_key(KeyEvent::new(KeyCode::Char('@'), KeyModifiers::CONTROL | KeyModifiers::ALT), &mut app, None);
+        assert_eq!(app.active_tab().input, "@");
+    }
 }

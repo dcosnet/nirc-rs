@@ -1,4 +1,4 @@
-/// Normalised chat message — protocol-agnostic representation.
+//! Normalised chat message — protocol-agnostic representation.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,12 @@ pub enum MessageKind {
     Private,
     FileTransfer { filename: String, size_bytes: u64, source: String },
     Error,
+    /// High-visibility security/probe alert (CTCP VERSION scan, whois
+    /// notification, etc.). Routed to the **active tab** regardless of
+    /// source so the user always sees it where they're looking, plus
+    /// logged to the network/server tab for reference. Rendered bold +
+    /// high-contrast in the chat view.
+    Alert,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,22 +60,17 @@ impl ChatMessage {
         Self { id: Self::new_id(), protocol, kind: MessageKind::Error, source: source.to_owned(), sender: String::new(), body: body.to_owned(), timestamp: Utc::now(), is_own: false, remote_ts: false }
     }
 
-    /// Private / direct message.
-    pub fn private(protocol: crate::core::protocol::ProtocolType, source: &str, sender: &str, body: &str, is_own: bool) -> Self {
-        Self { id: Self::new_id(), protocol, kind: MessageKind::Private, source: source.to_owned(), sender: sender.to_owned(), body: body.to_owned(), timestamp: Utc::now(), is_own, remote_ts: false }
+    /// High-visibility security/probe alert. Routed to the active tab by
+    /// `App::route_message` so the user always sees it where they're
+    /// looking. Rendered bold + high-contrast in the chat view.
+    pub fn alert(protocol: crate::core::protocol::ProtocolType, source: &str, sender: &str, body: &str) -> Self {
+        Self { id: Self::new_id(), protocol, kind: MessageKind::Alert, source: source.to_owned(), sender: sender.to_owned(), body: body.to_owned(), timestamp: Utc::now(), is_own: false, remote_ts: false }
     }
 
     /// Override the timestamp (used by IRCv3 server-time, Matrix event
     /// origin_server_ts, etc.). Returns `self` for chaining.
     pub fn with_timestamp(mut self, ts: DateTime<Utc>) -> Self {
         self.timestamp = ts;
-        self
-    }
-
-    /// Mark that this message's timestamp came from the remote server rather
-    /// than the local clock. The TUI renders these with a distinct style.
-    pub fn with_remote_ts(mut self) -> Self {
-        self.remote_ts = true;
         self
     }
 

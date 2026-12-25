@@ -1,4 +1,4 @@
-//! Matrix protocol backend — Phase D (0.2.0).
+//! Matrix protocol backend.
 //!
 //! Full Matrix client backed by `matrix-sdk 0.18` with megolm E2EE.
 //!
@@ -65,7 +65,7 @@ pub struct MatrixConfig {
     pub tx: mpsc::Sender<ChatMessage>,
     /// Optional access token for resume (skip password login).
     pub access_token: Option<String>,
-    /// If true, attempt SSO login (not yet supported in 0.2.0 — will bail).
+    /// Log in through the homeserver's single sign-on page in the browser.
     pub sso: bool,
     /// Passphrase for the SQLite crypto store (defaults to a fixed string).
     pub e2ee_passphrase: Option<String>,
@@ -86,20 +86,10 @@ pub enum MatrixResponse {
     Devices {
         devices: Vec<DeviceEntry>,
     },
-    VerifyStarted {
-        user_id: String,
-        device_id: String,
-        flow_id: String,
-    },
     VerifyEmojis {
         user_id: String,
         device_id: String,
         emojis: Vec<(String, String)>, // (emoji, description)
-        flow_id: String,
-    },
-    VerifyDone {
-        user_id: String,
-        device_id: String,
     },
     Error(String),
 }
@@ -120,14 +110,10 @@ pub enum MatrixCommand {
     Msg { room_id: String, body: String },
     /// Send an emote (`/me`) to a room.
     Emote { room_id: String, body: String },
-    /// Send a notice to a room.
-    Notice { room_id: String, body: String },
     /// Join a room by ID or alias.
     JoinRoom { room_id_or_alias: String },
     /// Leave a room.
     LeaveRoom { room_id: String },
-    /// Set typing notification.
-    Typing { room_id: String, typing: bool },
     /// Create a new room.
     CreateRoom { name: String, alias: Option<String> },
     /// Invite a user to a room.
@@ -255,15 +241,19 @@ async fn build_and_login(config: &MatrixConfig) -> anyhow::Result<Client> {
         client.restore_session(AuthSession::Matrix(session)).await?;
         info!(user_id = %config.user_id, "Matrix session loaded from token");
     } else if config.sso {
-        // D-3.4: SSO/OIDC login flow.
-        // SSO requires browser interaction. Emit instructions and defaults
-        // to a URL-based approach compatible with matrix-sdk 0.18.
-        let _ = config.tx.send(ChatMessage::notice(
-            ProtocolType::Matrix, "",
-            "*** Matrix SSO is not yet supported in this build. \
-     Use password login or provide an access_token in config.",
-        )).await;
-        anyhow::bail!("SSO login not yet implemented for matrix-sdk 0.18")
+        // SSO: the homeserver's login page opens in the desktop browser and
+        // redirects back to a one-shot listener on 127.0.0.1.
+        let tx = config.tx.clone();
+        auth.login_sso(move |url| async move {
+            let opened = crate::tui::media::open_external(&url).is_ok();
+            let how = if opened { "Opened your browser for Matrix SSO login" } else { "Open this address to log in to Matrix" };
+            let _ = tx.send(ChatMessage::notice(ProtocolType::Matrix, "Status", &format!("{how}: {url}"))).await;
+            Ok(())
+        })
+        .initial_device_display_name(config.device_name.as_deref().unwrap_or("nirc-rs"))
+        .send()
+        .await?;
+        info!(user_id = %config.user_id, "Matrix SSO login OK");
     } else {
         // Password login — use the localpart of user_id.
         let localpart = config
@@ -278,10 +268,8 @@ async fn build_and_login(config: &MatrixConfig) -> anyhow::Result<Client> {
         info!(user_id = %config.user_id, "Matrix password login OK");
     }
 
-    // Emit login success notice + token persistence info.
-    // the `e2e-encryption` feature is enabled at compile time, so E2EE
-    // is always available. We can't runtime-check until first sync, so report
-    // based on the feature flag.
+    // Login notice and token persistence. E2EE is compiled in (the
+    // `e2e-encryption` feature), so it is always reported as enabled.
     let e2ee_status = "E2EE enabled";
     let device_id = client
         .device_id()
@@ -378,7 +366,7 @@ async fn handle_room_message(
         },
         MessageType::File(file) => {
             let filename = file.filename().to_owned();
-            let size = file.info.as_ref().and_then(|i| i.size).map(|s| u64::from(s)).unwrap_or(0);
+            let size = file.info.as_ref().and_then(|i| i.size).map(u64::from).unwrap_or(0);
             let url = media_source_to_string(&file.source);
             ChatMessage {
                 id: event_id,
@@ -398,7 +386,7 @@ async fn handle_room_message(
         }
         MessageType::Image(image) => {
             let filename = image.filename().to_owned();
-            let size = image.info.as_ref().and_then(|i| i.size).map(|s| u64::from(s)).unwrap_or(0);
+            let size = image.info.as_ref().and_then(|i| i.size).map(u64::from).unwrap_or(0);
             let url = media_source_to_string(&image.source);
             ChatMessage {
                 id: event_id,
@@ -546,14 +534,6 @@ pub async fn run_matrix(
                             }
                         }
                     }
-                    Some(MatrixCommand::Notice { room_id, body }) => {
-                        if let Some(rid) = parse_room_id(&room_id, &config.tx) {
-                            if let Some(room) = client.get_room(&rid) {
-                                let content = RoomMessageEventContent::notice_plain(&body);
-                                let _ = room.send(content).await;
-                            }
-                        }
-                    }
                     Some(MatrixCommand::JoinRoom { room_id_or_alias }) => {
                         // Try parsing as room ID or alias.
                         let parsed: Result<matrix_sdk::ruma::OwnedRoomOrAliasId, _> =
@@ -594,13 +574,6 @@ pub async fn run_matrix(
                                             &format!("Leave failed: {e}"))).await;
                                     }
                                 }
-                            }
-                        }
-                    }
-                    Some(MatrixCommand::Typing { room_id, typing }) => {
-                        if let Some(rid) = parse_room_id(&room_id, &config.tx) {
-                            if let Some(room) = client.get_room(&rid) {
-                                let _ = room.typing_notice(typing).await;
                             }
                         }
                     }
@@ -782,9 +755,8 @@ pub async fn run_matrix(
                                         display_name: d.display_name.clone(),
                                         last_seen_ip: d.last_seen_ip.clone(),
                                         last_seen_ts: d.last_seen_ts.map(|ts| {
-                                            let dt = chrono::DateTime::from_timestamp(
-                                                ts.0.try_into().unwrap_or(0), 0
-                                            );
+                                            // `ts` is milliseconds since the epoch.
+                                            let dt = chrono::DateTime::from_timestamp_millis(i64::from(ts.0));
                                             dt.map(|d| d.format("%Y-%m-%d %H:%M:%S UTC").to_string())
                                                 .unwrap_or_else(|| ts.0.to_string())
                                         }),
@@ -903,8 +875,8 @@ async fn do_sas_verify(
     };
 
     if targets.is_empty() {
-        let msg = if device_id.is_some() {
-            format!("Device {} of {} not found or already verified", device_id.unwrap(), user_id)
+        let msg = if let Some(device) = device_id {
+            format!("Device {} of {} not found or already verified", device, user_id)
         } else {
             format!("All devices of {} are already verified", user_id)
         };
@@ -952,7 +924,7 @@ async fn do_sas_verify(
                 return MatrixResponse::Error("SAS: verification request was not accepted (stream ended)".into());
             }
 
-            // Now we can attempt to start the SAS flow.
+            // Start the SAS flow.
             match request.start_sas().await {
                 Ok(Some(sas)) => {
                     // Wait for the SAS state to reach KeysExchanged so we can show emojis/decimals.
@@ -1019,7 +991,6 @@ async fn do_sas_verify(
                         user_id: user_id.to_owned(),
                         device_id: target.device_id().to_string(),
                         emojis,
-                        flow_id,
                     }
                 }
                 Ok(None) => MatrixResponse::Error(

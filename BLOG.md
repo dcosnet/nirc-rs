@@ -1,0 +1,55 @@
+# nirc-rs 0.11.0 — five chat networks, one naim-style terminal
+
+*Jeremy Anderson · dcos.net · GPL-3.0-or-later*
+
+naim had the right idea about chat in a terminal: one status line on top,
+one input line at the bottom, a window list down the side, and keys that
+never make you reach for a mouse. nirc-rs keeps that layout and puts
+today's networks behind it — IRC, Matrix, ADC/DC++, Discord and Stoat —
+in a single Rust binary with no browser engine and no JavaScript runtime.
+
+## What 0.11.0 is about
+
+This release is about the protocols working against the real thing rather
+than looking like they do.
+
+**ADC talks to real hubs.** The client now has a stable identity: a random
+private ID kept in `~/.nirc/adc.pid`, with the client ID hubs see derived
+from it by Tiger hash, as ADC specifies. Hub passwords are answered the
+way hubs expect, searches carry a token so results land against the right
+query, private messages work, and `/adc get <sid> <path>` downloads from
+active peers into your download folder. Downloads only ever connect to a
+peer's public address, so a hub cannot aim one at your LAN.
+
+**IRC file transfers are standard DCC.** `/sendfile alice notes.pdf`
+offers a file with plain `DCC SEND`, which every IRC client understands.
+Incoming offers wait for `/acceptfile`, unless the sender is in your
+`auto_accept_from` list; files arrive as `.part` and are renamed only when
+complete, never over an existing file, with a SHA-256 for each transfer.
+
+**Stoat is a real client.** Bot or user session tokens, servers, channels
+and DMs as windows, edits, `/me`, invites and member lists, with ping
+keepalive, reconnects and rate-limit handling. Spacebar and Nerimity,
+which never had network code, are gone.
+
+**The small things work.** Variables and aliases expand in every command
+(`/alias hi /msg $1 hello $greeting`). Desktop notifications go through
+`notify-send`. `show_timestamps`, `download_dir` and `auto_accept_from`
+do what they say. `Ctrl-U` clears the line, AltGr types its character, and
+`Ctrl-N` walks windows in the order you opened them.
+
+## Getting it
+
+```sh
+git clone https://git.dcos.net/dcosnet/nirc-rs.git
+cd nirc-rs
+cargo build --release
+./target/release/nirc-rs
+```
+
+You need a Rust toolchain, a C compiler and SQLite (for Matrix encryption
+keys). Each protocol is a cargo feature, so
+`cargo build --release --no-default-features --features irc,matrix` gives
+you just those two. [QUICKSTART.md](QUICKSTART.md) walks through IRC with
+SASL, ADC, the vault and file transfers; [README.md](README.md) has every
+command and setting.

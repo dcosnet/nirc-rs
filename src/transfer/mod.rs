@@ -1,19 +1,13 @@
-//! File transfer infrastructure — Phase 14.
-//! TransferManager and FileTransfer record types.
+//! The transfer list: one [`FileTransfer`] record per file being sent or
+//! received, kept current from the DCC tasks' events (see
+//! `protocols::dcc`) and drawn by the transfers panel and the bandwidth
+//! summary.
 
-use crate::core::message::ChatMessage;
 use crate::core::protocol::ProtocolType;
-use crate::engine::mux::StreamId;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
-use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
-use tokio::sync::mpsc;
-
-pub mod engine;
-#[allow(unused_imports)]
-pub use engine::{TransferHeader, TransferProgress, TransferResult, format_progress_bar, receive_file, send_file};
 
 /// Generate a new unique transfer ID.
 pub fn new_transfer_id() -> String {
@@ -27,34 +21,32 @@ pub type TransferId = String;
 pub enum TransferDirection { Send, Receive }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransferState { Pending, Active, Complete, Failed, Cancelled }
+pub enum TransferState { Pending, Active, Complete, Failed }
 
 #[derive(Debug, Clone)]
 pub struct FileTransfer {
     pub id: TransferId, pub direction: TransferDirection, pub state: TransferState,
     pub protocol: ProtocolType, pub peer: String, pub filename: String,
     pub local_path: std::path::PathBuf, pub file_size: u64, pub bytes_transferred: u64,
-    pub sha256: Option<String>, pub stream_id: Option<StreamId>,
+    pub sha256: Option<String>,
     pub started_at: Option<DateTime<Utc>>, pub finished_at: Option<DateTime<Utc>>, pub error: Option<String>,
 }
 
 impl FileTransfer {
-    pub fn new_send(protocol: ProtocolType, peer: &str, filepath: &Path, tx: &mpsc::Sender<ChatMessage>) -> anyhow::Result<(Self, TransferId)> {
-        let filename = filepath.file_name().and_then(|n| n.to_str()).unwrap_or("unknown").to_owned();
+    /// A send of the regular file at `filepath` (resolved to an absolute path).
+    pub fn new_send(protocol: ProtocolType, peer: &str, filepath: &Path) -> anyhow::Result<Self> {
         let local_path = std::fs::canonicalize(filepath)?;
-        let file_size = std::fs::metadata(&local_path)?.len();
-        let id = new_transfer_id();
-        let transfer = Self { id: id.clone(), direction: TransferDirection::Send, state: TransferState::Pending, protocol, peer: peer.to_owned(), filename, local_path, file_size, bytes_transferred: 0, sha256: None, stream_id: None, started_at: None, finished_at: None, error: None };
-        let _ = tx.try_send(ChatMessage::notice(protocol, peer, &format!("Transfer queued: {} ({}B)", transfer.filename, file_size)));
-        Ok((transfer, id))
+        let meta = std::fs::metadata(&local_path)?;
+        anyhow::ensure!(meta.is_file(), "{} is not a regular file", filepath.display());
+        let filename = local_path.file_name().and_then(|n| n.to_str()).unwrap_or("unknown").to_owned();
+        Ok(Self::record(new_transfer_id(), TransferDirection::Send, protocol, peer, &filename, local_path, meta.len()))
     }
-    pub fn compute_hash(path: &Path) -> anyhow::Result<String> {
-        let mut f = std::fs::File::open(path)?; let mut h = Sha256::new(); std::io::copy(&mut f, &mut h)?;
-        Ok(format!("{:x}", h.finalize()))
+    fn record(id: TransferId, direction: TransferDirection, protocol: ProtocolType, peer: &str, filename: &str, local_path: PathBuf, file_size: u64) -> Self {
+        Self { id, direction, state: TransferState::Pending, protocol, peer: peer.to_owned(), filename: filename.to_owned(), local_path, file_size, bytes_transferred: 0, sha256: None, started_at: None, finished_at: None, error: None }
     }
     pub fn progress_percent(&self) -> f64 { if self.file_size == 0 { 0.0 } else { (self.bytes_transferred as f64 / self.file_size as f64) * 100.0 } }
     pub fn progress_str(&self) -> String {
-        let p = self.progress_percent(); let icon = match self.state { TransferState::Pending=>"⏳",TransferState::Active=>"▶",TransferState::Complete=>"✓",TransferState::Failed=>"✗",TransferState::Cancelled=>"⊘" };
+        let p = self.progress_percent(); let icon = match self.state { TransferState::Pending=>"⏳",TransferState::Active=>"▶",TransferState::Complete=>"✓",TransferState::Failed=>"✗" };
         format!("{icon} {p:.1}% ({}/{}) {}", human_bytes(self.bytes_transferred), human_bytes(self.file_size), self.filename)
     }
     pub fn eta_secs(&self) -> Option<f64> {
@@ -118,7 +110,6 @@ impl TransferSummary {
 
 pub struct TransferManager {
     transfers: DashMap<TransferId, FileTransfer>,
-    tx: mpsc::Sender<ChatMessage>,
     /// Per-transfer rate sampling state: (last_bytes, last_sample_time).
     /// Used by `summary()` to compute bytes/sec by comparing the current
     /// `bytes_transferred` to the previous sample. Entries are removed
@@ -129,35 +120,43 @@ pub struct TransferManager {
 // DashMap doesn't implement Clone directly; we use Arc internally in practice.
 // For testing convenience, provide a method to get a handle sharing the same map.
 impl TransferManager {
-    pub fn new(tx: mpsc::Sender<ChatMessage>) -> Self {
-        Self {
-            transfers: DashMap::new(),
-            tx,
-            rate_samples: DashMap::new(),
-        }
+    pub fn new() -> Self {
+        Self { transfers: DashMap::new(), rate_samples: DashMap::new() }
     }
-    /// Get a clone-like handle for sharing across tasks (in real usage, wrap in Arc).
-    pub fn clone_ref(&self) -> Self {
-        Self {
-            transfers: self.transfers.clone(),
-            tx: self.tx.clone(),
-            rate_samples: self.rate_samples.clone(),
-        }
-    }
+    /// Add a pending send of `filepath` to `peer`; returns its id.
     pub fn queue_send(&self, protocol: ProtocolType, peer: &str, filepath: &Path) -> anyhow::Result<TransferId> {
-        let (transfer, id) = FileTransfer::new_send(protocol, peer, filepath, &self.tx)?;
-        self.transfers.insert(id.clone(), transfer); Ok(id)
+        let transfer = FileTransfer::new_send(protocol, peer, filepath)?;
+        let id = transfer.id.clone();
+        self.transfers.insert(id.clone(), transfer);
+        Ok(id)
     }
-    pub fn queue_receive(&self, id: TransferId, protocol: ProtocolType, peer: &str, filename: &str, size: u64, save_path: &Path) {
-        let id_for_struct = id.clone();
-        self.transfers.insert(id, FileTransfer { id: id_for_struct, direction: TransferDirection::Receive, state: TransferState::Pending, protocol, peer: peer.to_owned(), filename: filename.to_owned(), local_path: save_path.to_path_buf(), file_size: size, bytes_transferred: 0, sha256: None, stream_id: None, started_at: None, finished_at: None, error: None });
+    /// Add a pending incoming offer under the id the protocol gave it.
+    pub fn queue_receive(&self, id: TransferId, protocol: ProtocolType, peer: &str, filename: &str, size: u64) {
+        let record = FileTransfer::record(id.clone(), TransferDirection::Receive, protocol, peer, filename, PathBuf::new(), size);
+        self.transfers.insert(id, record);
+    }
+    /// Mark a transfer finished: where the file is and its SHA-256.
+    pub fn complete(&self, id: &TransferId, path: &Path, sha256: &str, bytes: u64) {
+        if let Some(mut t) = self.transfers.get_mut(id) {
+            t.local_path = path.to_path_buf();
+            t.sha256 = Some(sha256.to_owned());
+            t.bytes_transferred = bytes;
+        }
+        self.update_state(id, TransferState::Complete);
+    }
+    /// Mark a transfer failed with the reason.
+    pub fn fail(&self, id: &TransferId, error: &str) {
+        if let Some(mut t) = self.transfers.get_mut(id) {
+            t.error = Some(error.to_owned());
+        }
+        self.update_state(id, TransferState::Failed);
     }
     pub fn get(&self, id: &TransferId) -> Option<FileTransfer> { self.transfers.get(id).map(|r| r.clone()) }
     pub fn update_state(&self, id: &TransferId, state: TransferState) {
         if let Some(mut t) = self.transfers.get_mut(id) {
             t.state = state;
             if matches!(state, TransferState::Active) && t.started_at.is_none() { t.started_at = Some(Utc::now()); }
-            if matches!(state, TransferState::Complete | TransferState::Failed | TransferState::Cancelled) {
+            if matches!(state, TransferState::Complete | TransferState::Failed) {
                 t.finished_at = Some(Utc::now());
                 // Clean up rate-sampling state — we won't sample a finished
                 // transfer again, and leaving stale entries would leak
@@ -168,7 +167,6 @@ impl TransferManager {
         }
     }
     pub fn update_progress(&self, id: &TransferId, bytes: u64) { if let Some(mut t) = self.transfers.get_mut(id) { t.bytes_transferred = bytes; } }
-    pub fn cancel(&self, id: &TransferId) -> bool { self.update_state(id, TransferState::Cancelled); true }
     pub fn list_all(&self) -> Vec<FileTransfer> { self.transfers.iter().map(|r| r.clone()).collect() }
     pub fn list_active(&self) -> Vec<FileTransfer> { self.transfers.iter().filter(|r| matches!(r.value().state, TransferState::Active | TransferState::Pending)).map(|r| r.clone()).collect() }
     /// Get the top N downloads (Receive direction) sorted by progress descending.
@@ -178,7 +176,7 @@ impl TransferManager {
                 && matches!(r.value().state, TransferState::Active | TransferState::Pending))
             .map(|r| r.clone())
             .collect();
-        dl.sort_by(|a, b| b.bytes_transferred.cmp(&a.bytes_transferred));
+        dl.sort_by_key(|t| std::cmp::Reverse(t.bytes_transferred));
         dl.truncate(n);
         dl
     }
@@ -189,7 +187,7 @@ impl TransferManager {
                 && matches!(r.value().state, TransferState::Active | TransferState::Pending))
             .map(|r| r.clone())
             .collect();
-        ul.sort_by(|a, b| b.bytes_transferred.cmp(&a.bytes_transferred));
+        ul.sort_by_key(|t| std::cmp::Reverse(t.bytes_transferred));
         ul.truncate(n);
         ul
     }
@@ -206,8 +204,9 @@ impl TransferManager {
         }
         (dl, ul)
     }
+    #[cfg(test)]
     pub fn remove(&self, id: &TransferId) -> bool {
-        if let Some(t) = self.transfers.get(id) { if matches!(t.state, TransferState::Complete | TransferState::Failed | TransferState::Cancelled) { drop(t); self.transfers.remove(id); self.rate_samples.remove(id); return true; } }
+        if let Some(t) = self.transfers.get(id) { if matches!(t.state, TransferState::Complete | TransferState::Failed) { drop(t); self.transfers.remove(id); self.rate_samples.remove(id); return true; } }
         false
     }
 
@@ -279,3 +278,41 @@ impl TransferManager {
 }
 
 
+
+impl Default for TransferManager {
+    fn default() -> Self { Self::new() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn send_requires_a_regular_file() {
+        let m = TransferManager::new();
+        let dir = tempfile::tempdir().unwrap();
+        assert!(m.queue_send(ProtocolType::Irc, "bob", dir.path()).is_err());
+        let f = dir.path().join("a.txt");
+        std::fs::write(&f, b"hello").unwrap();
+        let id = m.queue_send(ProtocolType::Irc, "bob", &f).unwrap();
+        let t = m.get(&id).unwrap();
+        assert_eq!((t.file_size, t.state, t.direction), (5, TransferState::Pending, TransferDirection::Send));
+    }
+
+    #[test]
+    fn receive_lifecycle() {
+        let m = TransferManager::new();
+        m.queue_receive("x1".into(), ProtocolType::Irc, "alice", "f.bin", 10);
+        m.update_state(&"x1".into(), TransferState::Active);
+        m.update_progress(&"x1".into(), 4);
+        assert_eq!(m.summary().active_downloads, 1);
+        m.complete(&"x1".into(), Path::new("/tmp/f.bin"), "ab", 10);
+        let t = m.get(&"x1".into()).unwrap();
+        assert_eq!((t.state, t.bytes_transferred, t.sha256.as_deref()), (TransferState::Complete, 10, Some("ab")));
+        assert!(t.started_at.is_some() && t.finished_at.is_some());
+        m.queue_receive("x2".into(), ProtocolType::Irc, "alice", "g.bin", 1);
+        m.fail(&"x2".into(), "refused");
+        assert_eq!(m.get(&"x2".into()).unwrap().error.as_deref(), Some("refused"));
+        assert!(m.remove(&"x2".into()));
+    }
+}

@@ -1,11 +1,11 @@
-//! Plugin/extension system — Phase 19.
+//! Plugin/extension system.
 //!
 //! Provides a hook-based plugin architecture where plugins can register
 //! handlers for specific events (message received, command issued, etc.).
 //! Plugins can be loaded from `~/.nirc/plugins/` as shared libraries (.so/.dylib)
 //! or registered at compile time via `PluginManager::register()`.
 //!
-//! ## Dynamic loading (N-3.1)
+//! ## Dynamic loading
 //!
 //! Plugins loaded from `.so`/`.dylib` files must expose a C ABI function:
 //!
@@ -27,7 +27,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
-/// Events that plugins can hook into.
+/// Events that plugins can hook into. The payloads are read by plugins
+/// (built in or loaded from `~/.nirc/plugins/`), not by nirc-rs itself.
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum HookEvent {
     /// A chat message was received from any protocol.
@@ -42,11 +44,11 @@ pub enum HookEvent {
     ProtocolDisconnected { protocol: ProtocolType, reason: String },
     /// The application is shutting down.
     Shutdown,
-    /// Custom event with string payload.
-    Custom { name: String, data: String },
 }
 
-/// Result of a hook invocation.
+/// Result of a hook invocation. Every variant is handled by the caller;
+/// the in-tree plugins only return some of them.
+#[allow(dead_code)]
 #[derive(Debug)]
 pub enum HookResult {
     /// Let the event continue processing normally.
@@ -158,7 +160,7 @@ impl PluginManager {
         }
     }
 
-    /// N-3.1: Load all shared libraries from the plugin directory.
+    /// Load all shared libraries from the plugin directory.
     ///
     /// Scans `~/.nirc/plugins/` for files matching `libnirc_*.so` (Linux) or
     /// `libnirc_*.dylib` (macOS). Each library must expose:
@@ -275,9 +277,11 @@ impl PluginManager {
         }
     }
 
-    /// List all loaded plugins.
-    pub fn list_plugins(&self) -> Vec<(&str, bool)> {
-        self.plugins.iter().map(|(name, loaded)| (name.as_str(), loaded.enabled)).collect()
+    /// List all loaded plugins with their metadata, sorted by name.
+    pub fn list_plugins(&self) -> Vec<(&str, bool, &PluginMeta)> {
+        let mut out: Vec<_> = self.plugins.iter().map(|(name, l)| (name.as_str(), l.enabled, l.plugin.meta())).collect();
+        out.sort_by_key(|(name, ..)| *name);
+        out
     }
 
     /// Dispatch a hook event to all enabled plugins.
@@ -312,34 +316,22 @@ impl PluginManager {
         loaded.plugin.on_command(name, args)
     }
 
+    #[cfg(test)]
     /// Check if a command name is registered by any plugin.
     pub fn is_plugin_command(&self, name: &str) -> bool {
         self.custom_commands.contains_key(name)
     }
 
-    /// Get help text for a plugin command.
-    pub fn command_help(&self, name: &str) -> Option<String> {
-        let plugin_name = self.custom_commands.get(name)?;
-        let loaded = self.plugins.get(plugin_name)?;
+    /// The spec (help, minimum arguments) of an enabled plugin's command.
+    pub fn command_spec(&self, name: &str) -> Option<PluginCommand> {
+        let loaded = self.plugins.get(self.custom_commands.get(name)?)?;
         if !loaded.enabled { return None; }
-        loaded.plugin.commands().iter()
-            .find(|c| c.name == name)
-            .map(|c| c.help.clone())
+        loaded.plugin.commands().into_iter().find(|c| c.name == name)
     }
 
     /// Path to the plugin directory.
     pub fn plugin_dir(&self) -> &Path { &self.plugin_dir }
 
-    /// List built-in (always-available) plugin commands.
-    pub fn builtin_commands() -> Vec<PluginCommand> {
-        vec![
-            PluginCommand { name: "plugins".into(), help: "List loaded plugins".into(), min_args: 0 },
-            PluginCommand { name: "plugin-load".into(), help: "Load a plugin by name".into(), min_args: 1 },
-            PluginCommand { name: "plugin-unload".into(), help: "Unload a plugin by name".into(), min_args: 1 },
-            PluginCommand { name: "plugin-enable".into(), help: "Enable a plugin".into(), min_args: 1 },
-            PluginCommand { name: "plugin-disable".into(), help: "Disable a plugin".into(), min_args: 1 },
-        ]
-    }
 }
 
 impl Default for PluginManager {
@@ -375,11 +367,6 @@ impl Plugin for UrlDetectorPlugin {
     }
 }
 
-// NOTE: The old `LogPlugin` type was removed in 0.3.0 (D-3.7). It was replaced
-// by `crate::logging::ChannelLogger` in 0.1.2, which provides per-channel
-// naim-format logging. The hook-based plugin logger was never registered in
-// production — only in the test below (which has also been removed).
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,7 +380,7 @@ mod tests {
         let mut mgr = PluginManager::new();
         mgr.register(Box::new(UrlDetectorPlugin));
         assert_eq!(mgr.list_plugins().len(), 1);
-        assert_eq!(mgr.list_plugins()[0].1, true); // enabled
+        assert!(mgr.list_plugins()[0].1); // enabled
 
         let msg = test_msg("check out https://example.com cool stuff");
         let result = mgr.dispatch_hook(&HookEvent::MessageReceived(msg));
@@ -413,7 +400,7 @@ mod tests {
         let mut mgr = PluginManager::new();
         mgr.register(Box::new(UrlDetectorPlugin));
         mgr.set_enabled("url-detector", false);
-        assert_eq!(mgr.list_plugins()[0].1, false);
+        assert!(!mgr.list_plugins()[0].1);
     }
 
     #[test]

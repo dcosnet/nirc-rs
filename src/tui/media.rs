@@ -1,37 +1,7 @@
-//! URL detection, inline photo rendering, and external video launching.
-//!
-//! ## URL detection
-//!
-//! Scans message bodies for URLs (http://, https://, ftp://, www. prefixes)
-//! and returns a list of `(byte_start, byte_end, url_text)` tuples. Used by
-//! `chat_view::render_body` to underline URLs and by the new `/url` command
-//! (planned) to open them.
-//!
-//! ## Inline photo support
-//!
-//! When the terminal supports one of:
-//!   - Kitty graphics protocol
-//!   - iTerm2 inline image protocol
-//!   - Sixel
-//! we can render images inline in the chat view. Detection is done lazily
-//! via the `TERM_PROGRAM` env var (iTerm2/wezterm/ghostty), `TERM` (Sixel
-//! capable terminals), or a runtime probe (`KITTY_WINDOW_ID`, etc.).
-//!
-//! If no inline-image protocol is available, `render_inline_image` is a
-//! graceful no-op that returns `false` so the caller can fall back to a
-//! textual placeholder.
-//!
-//! ## External video support
-//!
-//! Videos are NEVER rendered inline in the terminal (no terminal supports
-//! this). Instead, when a video URL is detected, we offer to launch it via
-//! the OS's default handler — `xdg-open` on Linux, `open` on macOS,
-//! `start` on Windows. The user invokes this via a `/video <url>` command
-//! or by middle-clicking the URL (planned).
-//!
-//! All media handling is graceful: if the environment doesn't support an
-//! inline protocol, or the OS has no `xdg-open`, the user sees a plain
-//! URL placeholder and can still open it manually.
+//! URLs in messages: detection (for underlining and `/url`), image /
+//! video / link classification, and opening them with the desktop's
+//! default handler (`xdg-open` on Linux, `open` on macOS, `start` on
+//! Windows). Only http(s) and www. URLs are handed to the handler.
 
 use std::process::Command;
 
@@ -99,14 +69,20 @@ pub fn detect_urls(text: &str) -> Vec<UrlSpan> {
         }
         // Strip trailing sentence punctuation that isn't part of the URL.
         // URLs CAN end with these chars in theory, but in chat context they're
-        // almost always sentence punctuation.
+        // almost always sentence punctuation. A closing paren is kept only
+        // when the URL opened one, e.g. `.../Rust_(language)`.
         while end > start + matched_len {
             let last_ch = text[..end].chars().last().unwrap();
-            if matches!(last_ch, '.' | ',' | ';' | '!' | '?') {
-                end -= last_ch.len_utf8();
-            } else {
-                break;
-            }
+            let url = &text[start..end];
+            let unbalanced = |open: char, close: char| url.matches(close).count() > url.matches(open).count();
+            let strip = match last_ch {
+                '.' | ',' | ';' | ':' | '!' | '?' => true,
+                ')' => unbalanced('(', ')'),
+                ']' => unbalanced('[', ']'),
+                _ => false,
+            };
+            if !strip { break; }
+            end -= last_ch.len_utf8();
         }
         let display_url = if is_bare_www {
             // Prepend https:// for opening. The displayed text keeps "www." only.
@@ -150,91 +126,9 @@ fn bytes_after_www_looks_like_domain(s: &str) -> bool {
     alnum >= 2 && has_dot
 }
 
-/// Inline image protocol support level detected for this terminal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ImageProtocolSupport {
-    /// Kitty graphics protocol (best quality, supports cell-aligned placement).
-    Kitty,
-    /// iTerm2 inline-image escape (also works in wezterm, ghostty).
-    Iterm2,
-    /// Sixel (older, scwoke-like).
-    Sixel,
-    /// No inline image protocol detected — fall back to text placeholder.
-    None,
-}
-
-/// Detect the terminal's inline-image protocol support by inspecting env
-/// vars. This is a conservative heuristic — we only claim support for a
-/// protocol if we see explicit evidence (env var or terminal-version
-/// marker) for it. False negatives are fine (we fall back to text); false
-/// positives would dump garbage escape sequences on screen.
-///
-/// Detection order: Kitty → iTerm2 → Sixel → None. The first match wins.
-pub fn detect_image_protocol() -> ImageProtocolSupport {
-    // Kitty sets KITTY_WINDOW_ID and/or TERM=xterm-kitty.
-    if std::env::var("KITTY_WINDOW_ID").is_ok()
-        || std::env::var("TERM").as_deref() == Ok("xterm-kitty")
-    {
-        return ImageProtocolSupport::Kitty;
-    }
-    // iTerm2 / wezterm / ghostty set TERM_PROGRAM.
-    match std::env::var("TERM_PROGRAM").as_deref() {
-        Ok("iTerm.app") | Ok("WezTerm") | Ok("ghostty") => {
-            return ImageProtocolSupport::Iterm2;
-        }
-        _ => {}
-    }
-    // Sixel: check TERM_FEATURES or a magic env var. Most sixel-capable
-    // terminals (mlterm, xterm with `-ti vt340`, foot, etc.) don't advertise
-    // it via env. We could send a DA1 query and parse the response, but
-    // that requires reading from stdin in raw mode which is invasive. Be
-    // conservative and only enable sixel if explicitly opted in via env.
-    if std::env::var("NIRC_SIXEL").as_deref() == Ok("1") {
-        return ImageProtocolSupport::Sixel;
-    }
-    ImageProtocolSupport::None
-}
-
-/// Outcome of an inline-image render attempt.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ImageRenderResult {
-    /// The image was rendered inline successfully.
-    Rendered,
-    /// The terminal doesn't support inline images. Caller should display a
-    /// text placeholder.
-    Unsupported,
-    /// The image data couldn't be fetched (network error, non-image content
-    /// type, etc.). Caller should display the URL as plain text.
-    FetchFailed(String),
-    /// The image data was too large to render inline (would push the TUI
-    /// layout off-screen). Caller should display the URL as plain text.
-    TooLarge,
-}
-
-/// Try to render an image URL inline. This is a no-op stub that always
-/// returns `Unsupported` in this build — the actual Kitty/iTerm2/Sixel
-/// emission code requires async image fetching (reqwest) and a place to
-/// stage the image data, which would need integration with the TUI's
-/// rendering loop. For now, the chat view calls this and gracefully falls
-/// back to a text placeholder when it returns `Unsupported`.
-///
-/// The eventual implementation will:
-///   1. Fetch the image bytes via reqwest (with a size cap, e.g. 4 MiB).
-///   2. Detect format (PNG / JPEG / GIF / WEBP) from Content-Type.
-///   3. Emit the appropriate escape sequence (Kitty graphics / iTerm2 / Sixel).
-///   4. Track the placement so the TUI can refresh it on redraw.
-///
-/// Even as a stub, this function is the single chokepoint that all inline
-/// image rendering flows through — when we wire up the real implementation,
-/// only this function needs to change.
-pub fn try_render_inline_image(_url: &str, _protocol: ImageProtocolSupport) -> ImageRenderResult {
-    // Stub: real implementation pending. Graceful fallback for now.
-    ImageRenderResult::Unsupported
-}
-
 /// Classify a URL as image / video / other, based on file extension or
-/// query-string hints. Used to decide whether to offer inline rendering
-/// (image) or external launching (video).
+/// query-string hints. Used to label links and the `/image` and
+/// `/video` replies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaKind {
     Image,
@@ -320,30 +214,6 @@ fn spawn_opener(cmd: &str, args: &[&str]) -> Result<(), String> {
     }
 }
 
-/// Write a "rendered image placeholder" line to stdout for debugging /
-/// fallback. This is what the TUI displays when inline rendering isn't
-/// supported: a small bracketed note that's still recognizable as an
-/// image attachment. Returns the display string (caller decides whether
-/// to write it to the ratatui buffer or to stdout).
-pub fn image_placeholder_text(url: &str, kind: MediaKind) -> String {
-    let label = match kind {
-        MediaKind::Image => "image",
-        MediaKind::Video => "video",
-        MediaKind::Other => "link",
-    };
-    // Truncate the URL display to keep the chat view tidy. 60 chars is
-    // a reasonable cap that fits most terminal widths without wrapping.
-    let max_url_display = 60;
-    let display_url = if url.chars().count() > max_url_display {
-        let mut s: String = url.chars().take(max_url_display - 1).collect();
-        s.push('\u{2026}'); // ellipsis
-        s
-    } else {
-        url.to_string()
-    };
-    format!("[{label}: {display_url}]")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,6 +252,12 @@ mod tests {
         let spans = detect_urls("(see https://example.com/page)");
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].display_url, "https://example.com/page");
+    }
+
+    #[test]
+    fn detect_url_keeps_balanced_parens() {
+        let spans = detect_urls("see https://en.wikipedia.org/wiki/Rust_(language).");
+        assert_eq!(spans[0].display_url, "https://en.wikipedia.org/wiki/Rust_(language)");
     }
 
     #[test]
@@ -433,16 +309,6 @@ mod tests {
         assert_eq!(classify_url("https://e.com/a.txt"), MediaKind::Other);
         // Query string stripped before classification.
         assert_eq!(classify_url("https://e.com/a.png?w=100"), MediaKind::Image);
-    }
-
-    #[test]
-    fn image_placeholder_truncates_long_urls() {
-        let long = "https://example.com/very/long/path/that/exceeds/sixty/characters/easily";
-        let p = image_placeholder_text(long, MediaKind::Image);
-        assert!(p.starts_with("[image: "));
-        assert!(p.ends_with('\u{2026}'));
-        // Cap should keep total length reasonable.
-        assert!(p.chars().count() < long.chars().count() + 10);
     }
 
     #[test]

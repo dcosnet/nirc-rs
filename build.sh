@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Build script for nirc-rs 0.8.1
-# Requires: Rust toolchain (rustc 1.75+, cargo)
+# Build script for nirc-rs
+# Requires: Rust toolchain (cargo) and a C compiler
 set -euo pipefail
 
-echo "=== nirc-rs 0.8.1 build ==="
+echo "=== nirc-rs build ==="
 
 case "${1:-release}" in
     release)

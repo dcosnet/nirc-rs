@@ -1,26 +1,23 @@
-//! ADC/DC++ protocol backend — Phase 4.
+//! ADC/DC++ protocol backend.
 //!
 //! Implements the ADC (Direct Connect) hub client protocol:
-//! - Hub connection with HSUP, SID assignment, BINF self-announcement
-//! - Password authentication via GPAS/HPAS
-//! - Broadcast messaging (BMSG) and direct messaging (EMSG)
-//! - Hub search (SCH) with result handling
-//! - PING/PONG keepalive to prevent idle disconnect
-//! - User tracking (online/offline) via BINF/BQUI/IQUI
+//! - Hub login: HSUP, SID assignment, BINF with PID/CID (CID = Tiger(PID)),
+//!   password via IGPA/HPAS (Tiger of password + the hub's random data)
+//! - Chat: BMSG to the hub, EMSG private messages
+//! - Search: BSCH with a token; DRES/URES results are matched back to it
+//! - Downloads: DRCM asks an active peer to connect; its DCTM names the
+//!   port; then CSUP/CINF/CGET/CSND on the client-to-client link
+//! - User list from BINF/IQUI; keepalive is an empty line
 //!
-//! Security architecture (0.7.0):
-//! A varnish-style guard layer sits between inbound ADC wire data and the
-//! protocol handler.  Each inbound command passes through a pipeline of
-//! guard rules that enforce rate limits, payload size caps, and peer
-//! address validation.  This prevents malicious hubs or peers from
-//! exploiting unvalidated BINF fields (e.g. I4/U4) to redirect C-C
-//! file-transfer connections to arbitrary hosts.
+//! Guards between the wire and the handler: line length cap, per-user chat
+//! rate limit, and peer address checks (no private, loopback or reserved
+//! addresses) so a hostile hub cannot point a download at an internal host.
 //!
 //! Wire protocol reference: <https://adc.sourceforge.net/ADC.html>
 
 use crate::core::message::{ChatMessage, MessageKind};
 use crate::core::protocol::ProtocolType;
-use sha2::{Sha256, Digest};
+use tiger::{Digest, Tiger};
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -60,13 +57,29 @@ impl TryFrom<char> for AdcMsgType {
     }
 }
 
+impl AdcMsgType {
+    /// The type letter that prefixes the command on the wire.
+    pub fn letter(self) -> char {
+        match self {
+            Self::Broadcast => 'B', Self::ClientClient => 'C', Self::Direct => 'D', Self::Echo => 'E',
+            Self::Feature => 'F', Self::Hub => 'H', Self::Info => 'I', Self::Udp => 'U',
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AdcMessage {
     pub msg_type: AdcMsgType,
     pub command: String,
     pub sid: String,
     pub params: Vec<String>,
-    pub raw: String,
+}
+
+impl AdcMessage {
+    /// Type letter plus command, as written on the wire: "ISID", "BMSG".
+    pub fn key(&self) -> String {
+        format!("{}{}", self.msg_type.letter(), self.command)
+    }
 }
 
 // ─── Escape / unescape ──────────────────────────────────────────────────────
@@ -114,7 +127,7 @@ pub fn adc_unescape(s: &str) -> String {
 /// ADC INF fields are concatenated as `KEYvalue` with no `=` separator,
 /// e.g. `NInickname`, `DEa description`.  The key is case-sensitive per
 /// the ADC spec.
-pub fn inf_field<'a>(params: &'a [String], key: &str) -> Option<String> {
+pub fn inf_field(params: &[String], key: &str) -> Option<String> {
     for p in params {
         if let Some(r) = p.strip_prefix(key) {
             return Some(adc_unescape(r));
@@ -136,7 +149,7 @@ pub fn parse_adc_message(line: &str) -> Option<AdcMessage> {
     let msg_type = AdcMsgType::try_from(bytes[0] as char).ok()?;
 
     // Skip any whitespace between the type char and the command (tolerates
-    // malformed input like "B MSG ..." as well as the canonical "BMSG ...").
+    // malformed input like "B MSG ..." as well as the normal "BMSG ...").
     let cmd_start = bytes[1..]
         .iter()
         .position(|&b| !b.is_ascii_whitespace())
@@ -168,7 +181,7 @@ pub fn parse_adc_message(line: &str) -> Option<AdcMessage> {
             | AdcMsgType::Udp,
     );
     let (sid, params_str) =
-        if carries_sid && rest.len() >= 4 && rest.as_bytes().get(4).map_or(true, |&b| b == b' ') {
+        if carries_sid && rest.len() >= 4 && rest.as_bytes().get(4).is_none_or(|&b| b == b' ') {
             (rest[..4].to_owned(), rest[4..].trim_start())
         } else {
             (String::new(), rest)
@@ -183,11 +196,10 @@ pub fn parse_adc_message(line: &str) -> Option<AdcMessage> {
         command: command.to_owned(),
         sid,
         params,
-        raw: line.to_owned(),
     })
 }
 
-// ─── Varnish-style guard pipeline ──────────────────────────────────────────
+// ─── Guards ─────────────────────────────────────────────────────────────────
 //
 // Guard rules intercept inbound data before it reaches protocol logic.
 // Each rule returns `Pass | Deny(reason)`.  The pipeline short-circuits
@@ -200,43 +212,60 @@ const MAX_LINE_LENGTH: usize = 4096;
 /// Maximum number of tracked users per hub session.
 const MAX_USERS: usize = 10_000;
 
-/// Private/local IP ranges that peers must not advertise for C-C connections.
-/// Connections to these are rejected at the guard layer.
-const BLOCKED_PREFIXES: &[&str] = &[
-    "0.",       // current network
-    "10.",      // RFC 1918
-    "127.",     // loopback
-    "169.254.", // link-local
-    "172.16.", "172.17.", "172.18.", "172.19.",
-    "172.20.", "172.21.", "172.22.", "172.23.",
-    "172.24.", "172.25.", "172.26.", "172.27.",
-    "172.28.", "172.29.", "172.30.", "172.31.", // RFC 1918
-    "192.0.0.", // IETF protocol assignments
-    "192.0.2.", // TEST-NET-1
-    "192.168.", // RFC 1918
-    "198.18.",  // benchmarking
-    "198.51.100.", // TEST-NET-2
-    "203.0.113.",  // TEST-NET-3
-    "224.",     // multicast
-    "225.", "226.", "227.", "228.", "229.",
-    "230.", "231.", "232.", "233.", "234.", "235.",
-    "236.", "237.", "238.", "239.",
-    "255.",     // broadcast
-    "::1",     // IPv6 loopback (string prefix match)
-];
+/// Tiger hash, as ADC uses for PID→CID and passwords.
+fn tiger(parts: &[&[u8]]) -> [u8; 24] {
+    let mut h = Tiger::new();
+    parts.iter().for_each(|p| h.update(p));
+    h.finalize().into()
+}
 
-/// Generate an ADC-compliant CID from a SID string.
-/// Uses SHA-256 (first 24 bytes) + RFC 4648 Base32 encoding (no padding).
-/// Produces a 39-character CID as required by the ADC specification.
-fn generate_cid(sid: &str) -> String {
-    let hash = Sha256::digest(sid.as_bytes());
-    base32_encode(&hash[..24])
+/// This client's ADC identity: a random PID (kept in `~/.nirc/adc.pid`
+/// so hubs see the same CID every session) and its CID = Tiger(PID).
+struct Identity {
+    pid: String,
+    cid: String,
+}
+
+impl Identity {
+    fn from_pid(pid: [u8; 24]) -> Self {
+        Self { pid: base32_encode(&pid), cid: base32_encode(&tiger(&[&pid])) }
+    }
+
+    fn load_or_create(path: &std::path::Path) -> anyhow::Result<Self> {
+        if let Some(pid) = std::fs::read_to_string(path).ok()
+            .and_then(|s| base32_decode(s.trim()))
+            .and_then(|b| <[u8; 24]>::try_from(b).ok())
+        {
+            return Ok(Self::from_pid(pid));
+        }
+        let mut pid = [0u8; 24];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut pid);
+        if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
+        std::fs::write(path, base32_encode(&pid))?;
+        Ok(Self::from_pid(pid))
+    }
+}
+
+/// RFC 4648 Base32 decoding (no padding); `None` on a bad character.
+fn base32_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 5 / 8);
+    let (mut bits, mut n_bits) = (0u64, 0u32);
+    for c in s.bytes() {
+        let v = match c { b'A'..=b'Z' => c - b'A', b'2'..=b'7' => c - b'2' + 26, _ => return None };
+        bits = (bits << 5) | v as u64;
+        n_bits += 5;
+        if n_bits >= 8 {
+            n_bits -= 8;
+            out.push((bits >> n_bits) as u8);
+        }
+    }
+    Some(out)
 }
 
 /// RFC 4648 Base32 encoding (A-Z, 2-7, no padding).
 fn base32_encode(data: &[u8]) -> String {
     const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-    let mut result = String::with_capacity((data.len() * 8 + 4) / 5);
+    let mut result = String::with_capacity((data.len() * 8).div_ceil(5));
     let mut bits = 0u64;
     let mut n_bits = 0u32;
     for &byte in data {
@@ -255,31 +284,38 @@ fn base32_encode(data: &[u8]) -> String {
     result
 }
 
-/// Rate-limit state per message source.
+/// Per-sender message rate limit: at most `max_per_window` messages in
+/// any `window`; the rest are dropped.
 struct RateGuard {
-    counts: HashMap<String, Instant>,
+    seen: HashMap<String, std::collections::VecDeque<Instant>>,
     window: Duration,
     max_per_window: usize,
 }
 
 impl RateGuard {
     fn new(window: Duration, max_per_window: usize) -> Self {
-        Self { counts: HashMap::new(), window, max_per_window }
+        Self { seen: HashMap::new(), window, max_per_window }
     }
 
-    /// Returns `true` if the message should be allowed.
+    /// Record a message from `key`; `false` when it is over the limit.
     fn allow(&mut self, key: &str) -> bool {
-        let now = Instant::now();
-        let entry = self.counts.entry(key.to_owned()).or_insert(now);
-        if now.duration_since(*entry) > self.window {
-            *entry = now;
-            true
-        } else {
-            // Within window — check burst via a simple heuristic.
-            // Full sliding-window counters are unnecessary; we use a
-            // coarse "one strike per source per window" policy.
-            true
+        self.allow_at(key, Instant::now())
+    }
+
+    fn allow_at(&mut self, key: &str, now: Instant) -> bool {
+        if self.seen.len() >= MAX_USERS && !self.seen.contains_key(key) {
+            let window = self.window;
+            self.seen.retain(|_, q| q.back().is_some_and(|t| now.duration_since(*t) < window));
         }
+        let q = self.seen.entry(key.to_owned()).or_default();
+        while q.front().is_some_and(|t| now.duration_since(*t) >= self.window) {
+            q.pop_front();
+        }
+        if q.len() >= self.max_per_window {
+            return false;
+        }
+        q.push_back(now);
+        true
     }
 }
 
@@ -337,97 +373,20 @@ fn link_local_ip(addr: &std::net::IpAddr) -> bool {
     }
 }
 
-// ─── Varnish-style content cache ──────────────────────────────────────────
-//
-// Caches hub responses (search results, user lists) with TTL-based eviction.
-// Mirrors Varnish Cache's object model: key → (value, expiry).  Lookups
-// return a cache hit immediately without wire I/O; misses fall through to
-// the hub and populate the cache for subsequent requests.
-
-/// Cache entry with creation timestamp for TTL eviction.
-#[derive(Debug, Clone)]
-struct CacheEntry<V> {
-    value: V,
-    inserted_at: Instant,
-}
-
-/// Time-to-live for cached search results (30 seconds).
-const SEARCH_CACHE_TTL: Duration = Duration::from_secs(30);
-/// Time-to-live for cached user list snapshots (60 seconds).
-const USERLIST_CACHE_TTL: Duration = Duration::from_secs(60);
-/// Maximum cache entries before eviction sweeps.
-const CACHE_MAX_ENTRIES: usize = 256;
-
-/// Generic TTL cache. Keys are String; values are any Clone type.
-/// Eviction is lazy (checked on insert and lookup).
-struct TtlCache<V: Clone> {
-    entries: HashMap<String, CacheEntry<V>>,
-    ttl: Duration,
-}
-
-impl<V: Clone> TtlCache<V> {
-    fn new(ttl: Duration) -> Self {
-        Self { entries: HashMap::new(), ttl }
-    }
-
-    /// Retrieve a cached value if present and not expired.
-    fn get(&mut self, key: &str) -> Option<V> {
-        let now = Instant::now();
-        let entry = self.entries.get(key)?;
-        if now.duration_since(entry.inserted_at) > self.ttl {
-            self.entries.remove(key);
-            None
-        } else {
-            Some(entry.value.clone())
-        }
-    }
-
-    /// Insert a value. Evict expired entries if at capacity.
-    fn insert(&mut self, key: String, value: V) {
-        if self.entries.len() >= CACHE_MAX_ENTRIES {
-            let now = Instant::now();
-            self.entries.retain(|_, e| now.duration_since(e.inserted_at) <= self.ttl);
-        }
-        self.entries.insert(key, CacheEntry { value, inserted_at: Instant::now() });
-    }
-
-    /// Invalidate all entries (e.g. on hub reconnect).
-    fn flush(&mut self) {
-        self.entries.clear();
-    }
-}
-
-// ─── Reverse proxy guard for C-C transfers ────────────────────────────────
+// ─── Download guard ─────────────────────────────────────────────────────────
 //
 // Before opening a C-C (client-to-client) file-transfer connection, the
 // proxy guard validates the target address against the peer's known-good
 // address from BINF.  This prevents SSRF attacks where a malicious hub
 // injects crafted I4/U4 fields to redirect connections to internal hosts.
 //
-// The guard also enforces:
-// - Connection timeout (prevents hanging on unreachable peers)
-// - Maximum redirect count (prevents redirect loops)
-// - Download size cap (prevents disk exhaustion from bogus TO fields)
+// The guard also enforces a connect timeout and a download size cap (a
+// peer's CSND size is not trusted beyond it).
 
 /// Maximum C-C connection timeout (10 seconds).
 const CC_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum download size from a single C-C transfer (2 GiB).
 const MAX_DOWNLOAD_SIZE: u64 = 2 * 1024 * 1024 * 1024;
-
-/// Validated peer endpoint for C-C connections.
-#[derive(Debug, Clone)]
-struct ValidatedEndpoint {
-    address: String,
-    validated_at: Instant,
-    /// TTL for endpoint validation (60 seconds — peer addresses can change).
-    ttl: Duration,
-}
-
-impl ValidatedEndpoint {
-    fn is_fresh(&self) -> bool {
-        Instant::now().duration_since(self.validated_at) < self.ttl
-    }
-}
 
 /// Result of the proxy guard's pre-connect validation.
 enum GuardVerdict {
@@ -530,8 +489,10 @@ pub struct AdcConfig {
     pub nickname: String,
     pub description: Option<String>,
     pub password: Option<String>,
-    /// Client identifier advertised in BINF (e.g. "nirc-rs/0.9.0").
+    /// Client identifier advertised in BINF (e.g. "nirc-rs/<version>").
     pub client_tag: Option<String>,
+    /// Folder for downloaded files (`[transfers] download_dir`).
+    pub download_dir: std::path::PathBuf,
     pub tx: mpsc::Sender<ChatMessage>,
 }
 
@@ -549,41 +510,28 @@ pub enum AdcCommand {
     Quit,
     /// Get the list of known users (returned as a notice).
     GetUsers,
-    /// Request a file download from a user.
-    ///
-    /// The ADC file transfer flow:
-    /// 1. We send `DRCM <our_sid> <target_sid>` (Reverse Connect to Me) to
-    ///    request the peer to connect back to us.
-    /// 2. We spin up a brief TCP listener.
-    /// 3. The peer connects and we send `DGET <path> <offset>`.
-    /// 4. The peer streams raw file data; we pipe it through the transfer
-    ///    engine (which adds NAIM framing + SHA-256 verification).
-    ///
-    /// For 0.4.0 we implement a simplified direct-download where the user
-    /// provides the peer's SID and file path, and we open a C-C connection
-    /// directly to the peer's known address (from BINF).
+    /// Download `path` (as in the peer's file list, e.g. `/Music/a.flac`)
+    /// from an active user. We send `DRCM` through the hub; the peer
+    /// answers with `DCTM` naming its port, and we connect to its
+    /// advertised address.
     GetFile { target_sid: String, path: String },
 }
 
 // ─── Keepalive interval ────────────────────────────────────────────────────
 
-/// Send a PING every 120 seconds to prevent hub idle disconnect.
+/// After this long without traffic an empty line keeps the hub link open.
 const PING_INTERVAL: Duration = Duration::from_secs(120);
+/// A DRCM request with no DCTM reply after this long is given up.
+const RCM_TIMEOUT: Duration = Duration::from_secs(60);
 
 // ─── Main loop ─────────────────────────────────────────────────────────────
 
 /// Run the ADC hub client. Connects, authenticates, announces, and enters the
 /// main read/dispatch loop.
 pub async fn run_adc(config: AdcConfig, mut cmd_rx: mpsc::Receiver<AdcCommand>) -> anyhow::Result<()> {
-    let AdcConfig {
-        hub_host,
-        hub_port,
-        nickname,
-        description,
-        password,
-        client_tag,
-        tx,
-    } = config;
+    let AdcConfig { hub_host, hub_port, nickname, description, password, client_tag, download_dir, tx } = config;
+    let pid_path = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from(".")).join(".nirc").join("adc.pid");
+    let ident = Identity::load_or_create(&pid_path)?;
 
     let addr = format!("{hub_host}:{hub_port}");
     info!(%addr, "Connecting to ADC hub");
@@ -592,27 +540,23 @@ pub async fn run_adc(config: AdcConfig, mut cmd_rx: mpsc::Receiver<AdcCommand>) 
     let mut reader = BufReader::new(reader);
     let mut line_buf = String::new();
 
-    // 1. Send SUP (support base + tiger hash).
     writer.write_all(b"HSUP ADBASE ADTIGR\n").await?;
     writer.flush().await?;
-    info!("Sent HSUP ADBASE ADTIGR");
 
-    let mut my_sid = String::new();
-    let mut hub_name = hub_host.clone();
-    // Track known users by SID.
-    let mut users: HashMap<String, TrackedUser> = HashMap::new();
-    // Whether the initial handshake (SID + BINF + optional GPAS/HPAS) is complete.
-    let mut handshake_done = false;
-    // Keepalive timer.
+    let mut session = Session {
+        my_sid: String::new(),
+        hub_name: hub_host.clone(),
+        users: HashMap::new(),
+        handshake_done: false,
+    };
     let mut last_activity = Instant::now();
-    // Guard: rate limiter for message processing.
-    #[allow(unused_variables)]
-    let msg_guard = RateGuard::new(Duration::from_secs(5), 100);
-    // Varnish-style caches: search results and user list snapshots.
-    let mut search_cache: TtlCache<String> = TtlCache::new(SEARCH_CACHE_TTL);
-    let mut userlist_cache: TtlCache<String> = TtlCache::new(USERLIST_CACHE_TTL);
-    // Track in-flight search queries for request coalescing.
-    let mut pending_searches: HashMap<String, Instant> = HashMap::new();
+    // Guard: per-user chat rate limit (hub messages are not limited).
+    let mut msg_guard = RateGuard::new(Duration::from_secs(5), 20);
+    // Search token → query; download token → (peer SID, path, asked at).
+    let mut searches: HashMap<String, String> = HashMap::new();
+    let mut downloads: HashMap<String, (String, String, Instant)> = HashMap::new();
+    let mut next_token: u32 = 1;
+    let mut token = || { next_token = next_token.wrapping_add(1); format!("{:08X}", next_token) };
 
     loop {
         line_buf.clear();
@@ -622,251 +566,217 @@ pub async fn run_adc(config: AdcConfig, mut cmd_rx: mpsc::Receiver<AdcCommand>) 
                     Ok(0) => { info!("ADC hub disconnected"); break; }
                     Ok(_) => {
                         let line = line_buf.trim_end_matches('\n').trim_end_matches('\r');
-                        // Guard: reject oversized lines before parsing.
                         if line.len() > MAX_LINE_LENGTH {
                             warn!(len = line.len(), "ADC line exceeds {}B — dropped", MAX_LINE_LENGTH);
                             continue;
                         }
                         last_activity = Instant::now();
-                        if let Some(msg) = parse_adc_message(line) {
-                            match handle_adc_message(
-                                &msg, &tx, &mut writer, &mut my_sid, &mut hub_name,
-                                &nickname, description.as_deref(),
-                                password.as_deref(), client_tag.as_deref(),
-                                &mut users, &mut handshake_done,
-                            ).await? {
-                                Some(CacheAction::CacheSearchResult { query, body }) => {
-                                    search_cache.insert(query, body);
-                                    // Clear pending search since results arrived.
-                                    pending_searches.retain(|_, t| Instant::now().duration_since(*t) < Duration::from_secs(15));
-                                }
-                                None => {}
+                        let Some(msg) = parse_adc_message(line) else { continue };
+                        let user_chat = matches!(msg.key().as_str(), "BMSG" | "EMSG" | "DMSG") && !msg.sid.is_empty();
+                        if user_chat && !msg_guard.allow(&msg.sid) {
+                            debug!(sid = %msg.sid, "ADC chat over the rate limit, dropped");
+                            continue;
+                        }
+                        let login = Login { ident: &ident, nickname: &nickname, description: description.as_deref(),
+                            password: password.as_deref(), client_tag: client_tag.as_deref() };
+                        match handle_adc_message(&msg, &tx, &mut writer, &mut session, &login).await? {
+                            Some(HubEvent::SearchHit { token, line }) => {
+                                let query = searches.get(&token).map(String::as_str).unwrap_or("?");
+                                let _ = tx.send(ChatMessage::notice(ProtocolType::Adc, &session.hub_name, &format!("[{query}] {line}"))).await;
                             }
+                            Some(HubEvent::PeerReady { from_sid, port, token }) => {
+                                downloads.retain(|_, (_, _, at)| at.elapsed() < RCM_TIMEOUT);
+                                let Some((sid, path, _)) = downloads.remove(&token) else {
+                                    debug!(%token, "DCTM for no download of ours");
+                                    continue;
+                                };
+                                let peer = session.users.get(&sid).filter(|_| sid == from_sid);
+                                let ip = match proxy_guard_check(peer, &sid, &path) {
+                                    GuardVerdict::Allow { address } => address.rsplit_once(':').map(|(ip, _)| ip.to_owned()).unwrap_or(address),
+                                    GuardVerdict::Deny { reason } => {
+                                        let _ = tx.send(ChatMessage::error(ProtocolType::Adc, &session.hub_name, &reason)).await;
+                                        continue;
+                                    }
+                                };
+                                let nick = peer.map(|u| u.nickname.clone()).unwrap_or_default();
+                                let job = Download { addr: format!("{ip}:{port}"), token, cid: ident.cid.clone(), path, nick,
+                                    hub: session.hub_name.clone(), dir: download_dir.clone(), tx: tx.clone() };
+                                tokio::spawn(job.run());
+                            }
+                            None => {}
                         }
                     }
                     Err(e) => { warn!(%e, "ADC read error"); break; }
                 }
             }
             cmd = cmd_rx.recv() => {
-                match cmd {
-                    Some(AdcCommand::Msg { target_sid, body }) => {
-                        let escaped = adc_escape(&body);
-                        let line = format!("EMSG {} {} {}\n", my_sid, target_sid, escaped);
-                        if writer.write_all(line.as_bytes()).await.is_err() { break; }
-                        let _ = writer.flush().await;
-                        last_activity = Instant::now();
-                    }
-                    Some(AdcCommand::BroadcastMsg { body }) => {
-                        let escaped = adc_escape(&body);
-                        let line = format!("BMSG {} {}\n", my_sid, escaped);
-                        if writer.write_all(line.as_bytes()).await.is_err() { break; }
-                        let _ = writer.flush().await;
-                        last_activity = Instant::now();
-                    }
+                let my_sid = session.my_sid.clone();
+                let line = match cmd {
+                    None | Some(AdcCommand::Quit) => break,
+                    Some(AdcCommand::Msg { target_sid, body }) => format!("EMSG {my_sid} {target_sid} {} PM{my_sid}\n", adc_escape(&body)),
+                    Some(AdcCommand::BroadcastMsg { body }) => format!("BMSG {my_sid} {}\n", adc_escape(&body)),
                     Some(AdcCommand::Search { query }) => {
-                        // Cache lookup: return cached results if fresh.
-                        if let Some(cached) = search_cache.get(&query) {
-                            let _ = tx.send(ChatMessage::notice(
-                                ProtocolType::Adc, &hub_name,
-                                &format!("[cached] {cached}"),
-                            )).await;
-                            continue;
-                        }
-                        // Request coalescing: skip if same query is already in-flight.
-                        if pending_searches.contains_key(&query) {
-                            debug!(%query, "Search coalesced — query already in-flight");
-                            continue;
-                        }
-                        pending_searches.insert(query.clone(), Instant::now());
-                        let escaped = adc_escape(&query);
-                        let line = format!("SCH {} AN{}\n", my_sid, escaped);
-                        if writer.write_all(line.as_bytes()).await.is_err() { break; }
-                        let _ = writer.flush().await;
-                        last_activity = Instant::now();
+                        let terms: Vec<String> = query.split_whitespace().map(|w| format!("AN{}", adc_escape(w))).collect();
+                        if terms.is_empty() { continue; }
+                        let tok = token();
+                        searches.insert(tok.clone(), query.clone());
+                        if searches.len() > 64 { searches.retain(|k, _| *k >= tok); }
+                        format!("BSCH {my_sid} {} TO{tok}\n", terms.join(" "))
                     }
                     Some(AdcCommand::GetUsers) => {
-                        // Cache lookup: return cached user list if fresh.
-                        let cache_key = format!("users:{}", users.len());
-                        if let Some(cached) = userlist_cache.get(&cache_key) {
-                            let _ = tx.send(ChatMessage::notice(
-                                ProtocolType::Adc, &hub_name,
-                                &format!("[cached] {cached}"),
-                            )).await;
+                        let _ = tx.send(ChatMessage::notice(ProtocolType::Adc, &session.hub_name, &session.user_list())).await;
+                        continue;
+                    }
+                    Some(AdcCommand::GetFile { target_sid, path }) => {
+                        if let GuardVerdict::Deny { reason } = proxy_guard_check(session.users.get(&target_sid), &target_sid, &path) {
+                            let _ = tx.send(ChatMessage::error(ProtocolType::Adc, &session.hub_name, &reason)).await;
                             continue;
                         }
-                        let user_list: Vec<String> = users.values().map(|u| {
-                            match (&u.share_size, &u.description) {
-                                (Some(sz), Some(de)) => format!("  {} {} ({} — {})", u.sid, u.nickname, human_bytes(*sz), de),
-                                (Some(sz), None) => format!("  {} {} ({})", u.sid, u.nickname, human_bytes(*sz)),
-                                (None, Some(de)) => format!("  {} {} — {}", u.sid, u.nickname, de),
-                                (None, None) => format!("  {} {}", u.sid, u.nickname),
-                            }
-                        }).collect();
-                        let body = if user_list.is_empty() {
-                            "No users on hub".to_owned()
-                        } else {
-                            format!("Users on {} ({}):\n{}", hub_name, users.len(), user_list.join("\n"))
-                        };
-                        userlist_cache.insert(cache_key, body.clone());
-                        let _ = tx.send(ChatMessage::notice(ProtocolType::Adc, &hub_name, &body)).await;
+                        let tok = token();
+                        downloads.insert(tok.clone(), (target_sid.clone(), path.clone(), Instant::now()));
+                        let nick = session.users.get(&target_sid).map(|u| u.nickname.clone()).unwrap_or_default();
+                        let _ = tx.send(ChatMessage::notice(ProtocolType::Adc, &session.hub_name,
+                            &format!("Asking {nick} to connect for {path}"))).await;
+                        format!("DRCM {my_sid} {target_sid} ADC/1.0 {tok}\n")
                     }
-                    Some(AdcCommand::Quit) | None => break,
-                    Some(AdcCommand::GetFile { target_sid, path }) => {
-                        // Proxy guard: validate target via step-down rules.
-                        let verdict = proxy_guard_check(users.get(&target_sid), &target_sid, &path);
-                        let addr = match verdict {
-                            GuardVerdict::Allow { address } => address,
-                            GuardVerdict::Deny { reason } => {
-                                let _ = tx.send(ChatMessage::error(
-                                    ProtocolType::Adc, &hub_name, &reason,
-                                )).await;
-                                continue;
-                            }
-                        };
-                        // All guards passed — spawn the C-C download task.
-                        let path_str = path;
-                        let nick = users.get(&target_sid).map(|u| u.nickname.clone()).unwrap_or_default();
-                        let _ = tx.send(ChatMessage::notice(
-                            ProtocolType::Adc, &hub_name,
-                            &format!("Connecting to {nick} ({addr}) for file download: {path_str} ..."),
-                        )).await;
-                        let save_dir = dirs::download_dir()
-                            .unwrap_or_else(|| std::path::PathBuf::from("./downloads"));
-                        let filename = std::path::Path::new(&path_str)
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("download");
-                        let save_path = save_dir.join(filename);
-                        let msg_tx = tx.clone();
-                        let hub = hub_name.clone();
-                        let sid = my_sid.clone();
-                        let escaped = adc_escape(&path_str);
-                        tokio::spawn(async move {
-                            // Proxy guard: enforce connection timeout.
-                            let stream = match tokio::time::timeout(CC_CONNECT_TIMEOUT, TcpStream::connect(&addr)).await {
-                                Ok(Ok(s)) => s,
-                                Ok(Err(e)) => {
-                                    let _ = msg_tx.send(ChatMessage::error(
-                                        ProtocolType::Adc, &hub,
-                                        &format!("Cannot connect to {nick} at {addr}: {e}"),
-                                    )).await;
-                                    return;
-                                }
-                                Err(_) => {
-                                    let _ = msg_tx.send(ChatMessage::error(
-                                        ProtocolType::Adc, &hub,
-                                        &format!("Connection to {nick} at {addr} timed out ({}s)", CC_CONNECT_TIMEOUT.as_secs()),
-                                    )).await;
-                                    return;
-                                }
-                            };
-                            let get_line = format!("CGET {sid} {escaped} 0\n");
-                            // Split the TcpStream into read/write halves so we can
-                            // wrap each in its own buffered handle without cloning.
-                            let (read_half, write_half) = stream.into_split();
-                            let mut writer = tokio::io::BufWriter::new(write_half);
-                            if writer.write_all(get_line.as_bytes()).await.is_err()
-                                || writer.flush().await.is_err()
-                            {
-                                let _ = msg_tx.send(ChatMessage::error(
-                                    ProtocolType::Adc, &hub, "Failed to send CGET",
-                                )).await;
-                                return;
-                            }
-                            let mut reader = tokio::io::BufReader::new(read_half);
-                            let mut file = match tokio::fs::File::create(&save_path).await {
-                                Ok(f) => f,
-                                Err(e) => {
-                                    let _ = msg_tx.send(ChatMessage::error(
-                                        ProtocolType::Adc, &hub, &format!("Cannot create file: {e}"),
-                                    )).await;
-                                    return;
-                                }
-                            };
-                            use tokio::io::AsyncReadExt;
-                            let mut buf = vec![0u8; 256 * 1024];
-                            let mut total = 0u64;
-                            loop {
-                                match reader.read(&mut buf).await {
-                                    Ok(0) => break,
-                                    Ok(n) => {
-                                        // Proxy guard: enforce download size cap.
-                                        total += n as u64;
-                                        if total > MAX_DOWNLOAD_SIZE {
-                                            let _ = msg_tx.send(ChatMessage::error(
-                                                ProtocolType::Adc, &hub,
-                                                &format!(
-                                                    "Download aborted: exceeded {}B size cap ({}B received)",
-                                                    MAX_DOWNLOAD_SIZE, human_bytes(total),
-                                                ),
-                                            )).await;
-                                            return;
-                                        }
-                                        if tokio::io::AsyncWriteExt::write_all(&mut file, &buf[..n]).await.is_err() { break; }
-                                    }
-                                    Err(e) => {
-                                        let _ = msg_tx.send(ChatMessage::error(
-                                            ProtocolType::Adc, &hub,
-                                            &format!("Download error after {} bytes: {e}", human_bytes(total)),
-                                        )).await;
-                                        return;
-                                    }
-                                }
-                            }
-                            let _ = msg_tx.send(ChatMessage::notice(
-                                ProtocolType::Adc, &hub,
-                                &format!("Download complete: {path_str} ({} from {nick})", human_bytes(total)),
-                            )).await;
-                        });
-                    }
-                }
+                };
+                if writer.write_all(line.as_bytes()).await.is_err() || writer.flush().await.is_err() { break; }
+                last_activity = Instant::now();
             }
-            // Keepalive: send PING if idle too long.
             _ = tokio::time::sleep_until(last_activity + PING_INTERVAL) => {
-                info!("Sending PING keepalive");
-                if writer.write_all(b"HPING\n").await.is_err() { break; }
-                if writer.flush().await.is_err() { break; }
+                if writer.write_all(b"\n").await.is_err() || writer.flush().await.is_err() { break; }
                 last_activity = Instant::now();
             }
         }
     }
+    Ok(())
+}
 
-    // Send QUIT on clean exit.
-    if !my_sid.is_empty() {
-        let _ = writer
-            .write_all(format!("IQUI {} RDnormal\\squit\n", my_sid).as_bytes())
-            .await;
-        let _ = writer.flush().await;
+/// Hub session state shared by the loop and the message handler.
+struct Session {
+    my_sid: String,
+    hub_name: String,
+    users: HashMap<String, TrackedUser>,
+    handshake_done: bool,
+}
+
+impl Session {
+    /// "SID nick (share, client) — description" per user, sorted.
+    fn user_list(&self) -> String {
+        let mut lines: Vec<String> = self.users.values().map(|u| {
+            let facts: Vec<String> = u.share_size.map(human_bytes).into_iter().chain(u.client.clone()).collect();
+            let facts = if facts.is_empty() { String::new() } else { format!(" ({})", facts.join(", ")) };
+            let desc = u.description.as_deref().map(|d| format!(" — {d}")).unwrap_or_default();
+            format!("  {} {}{facts}{desc}", u.sid, u.nickname)
+        }).collect();
+        lines.sort_by_key(|l| l.to_lowercase());
+        if lines.is_empty() { format!("No users on {}", self.hub_name) }
+        else { format!("Users on {} ({}):\n{}", self.hub_name, lines.len(), lines.join("\n")) }
+    }
+}
+
+/// What we announce and answer with at login.
+struct Login<'a> {
+    ident: &'a Identity,
+    nickname: &'a str,
+    description: Option<&'a str>,
+    password: Option<&'a str>,
+    client_tag: Option<&'a str>,
+}
+
+/// Hub messages the loop acts on.
+enum HubEvent {
+    /// One search result line for the search with this token.
+    SearchHit { token: String, line: String },
+    /// A peer answered our DRCM: connect to its address on `port`.
+    PeerReady { from_sid: String, port: u16, token: String },
+}
+
+/// One client-to-client download: connect, CSUP/CINF with our token,
+/// CGET the whole file, read CSND and exactly that many bytes.
+struct Download {
+    addr: String,
+    token: String,
+    cid: String,
+    path: String,
+    nick: String,
+    hub: String,
+    dir: std::path::PathBuf,
+    tx: mpsc::Sender<ChatMessage>,
+}
+
+impl Download {
+    async fn run(self) {
+        let reply = match self.fetch().await {
+            Ok((dest, bytes)) => ChatMessage::notice(ProtocolType::Adc, &self.hub,
+                &format!("Downloaded {} from {}: {} ({})", self.path, self.nick, dest.display(), human_bytes(bytes))),
+            Err(e) => ChatMessage::error(ProtocolType::Adc, &self.hub, &format!("Download of {} from {} failed: {e}", self.path, self.nick)),
+        };
+        let _ = self.tx.send(reply).await;
     }
 
-    Ok(())
+    async fn fetch(&self) -> anyhow::Result<(std::path::PathBuf, u64)> {
+        use tokio::io::AsyncReadExt;
+        let stream = tokio::time::timeout(CC_CONNECT_TIMEOUT, TcpStream::connect(&self.addr)).await
+            .map_err(|_| anyhow::anyhow!("no connection to {} within {}s", self.addr, CC_CONNECT_TIMEOUT.as_secs()))??;
+        let (rd, mut wr) = stream.into_split();
+        let mut rd = BufReader::new(rd);
+        let escaped = adc_escape(&self.path);
+        wr.write_all(format!("CSUP ADBASE ADTIGR\nCINF ID{} TO{}\nCGET file {escaped} 0 -1\n", self.cid, self.token).as_bytes()).await?;
+        wr.flush().await?;
+        // Read control lines until CSND (the data follows it) or CSTA (an error).
+        let size = loop {
+            let mut line = String::new();
+            let n = tokio::time::timeout(CC_CONNECT_TIMEOUT, rd.read_line(&mut line)).await
+                .map_err(|_| anyhow::anyhow!("the peer went quiet"))??;
+            anyhow::ensure!(n > 0 && line.len() <= MAX_LINE_LENGTH, "the peer closed the connection");
+            let Some(msg) = parse_adc_message(line.trim_end()) else { continue };
+            match msg.key().as_str() {
+                "CSND" => break msg.params.get(2).and_then(|s| s.parse::<u64>().ok())
+                    .ok_or_else(|| anyhow::anyhow!("CSND without a size"))?,
+                "CSTA" if msg.params.first().is_some_and(|c| !c.starts_with('0')) => {
+                    anyhow::bail!("{}", msg.params.get(1).map(|d| adc_unescape(d)).unwrap_or_else(|| "refused".into()))
+                }
+                _ => {}
+            }
+        };
+        anyhow::ensure!(size <= MAX_DOWNLOAD_SIZE, "the peer offers {} (over the {} cap)", human_bytes(size), human_bytes(MAX_DOWNLOAD_SIZE));
+        let name = std::path::Path::new(&self.path).file_name().and_then(|n| n.to_str())
+            .and_then(crate::protocols::dcc::sanitize_filename).unwrap_or_else(|| "download".into());
+        tokio::fs::create_dir_all(&self.dir).await?;
+        let dest = crate::protocols::dcc::unique_path(&self.dir, &name);
+        let part = crate::protocols::dcc::part_path(&dest);
+        let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(&part).await?;
+        let copied = tokio::io::copy(&mut (&mut rd).take(size), &mut file).await;
+        let ok = matches!(copied, Ok(n) if n == size);
+        if ok { file.sync_all().await?; }
+        drop(file);
+        if !ok {
+            let _ = tokio::fs::remove_file(&part).await;
+            anyhow::bail!("the transfer stopped early ({} of {})", human_bytes(copied.unwrap_or(0)), human_bytes(size));
+        }
+        tokio::fs::rename(&part, &dest).await?;
+        Ok((dest, size))
+    }
 }
 
 // ─── Message handler ────────────────────────────────────────────────────────
 
 /// Optional action returned from the message handler for the caller to execute
 /// (e.g. caching a search result). Keeps the handler signature focused.
-enum CacheAction {
-    CacheSearchResult { query: String, body: String },
-}
-
 /// Handle a single ADC message from the hub. May write to `writer` (e.g. BINF
 /// response after SID, HPAS response to GPAS).
-#[allow(clippy::too_many_arguments)]
 async fn handle_adc_message(
     msg: &AdcMessage,
     tx: &mpsc::Sender<ChatMessage>,
     writer: &mut (impl AsyncWriteExt + Unpin),
-    my_sid: &mut String,
-    hub_name: &mut String,
-    nickname: &str,
-    description: Option<&str>,
-    password: Option<&str>,
-    client_tag: Option<&str>,
-    users: &mut HashMap<String, TrackedUser>,
-    handshake_done: &mut bool,
-) -> anyhow::Result<Option<CacheAction>> {
-    match msg.command.as_str() {
+    session: &mut Session,
+    login: &Login<'_>,
+) -> anyhow::Result<Option<HubEvent>> {
+    let Session { my_sid, hub_name, users, handshake_done } = session;
+    let Login { ident, nickname, description, password, client_tag } = *login;
+    let key = msg.key();
+    match key.as_str() {
         // ── Session setup ────────────────────────────────────────────────
 
         "ISID" => {
@@ -876,7 +786,7 @@ async fn handle_adc_message(
                 info!(sid = %my_sid, "Received SID");
 
                 // Immediately after SID, send BINF to announce ourselves.
-                send_binf(writer, my_sid, nickname, description, client_tag).await?;
+                send_binf(writer, my_sid, ident, nickname, description, client_tag).await?;
                 // Mark handshake done for non-password hubs.
                 // Password-protected hubs will re-set this after IHAL.
                 if !*handshake_done {
@@ -903,23 +813,13 @@ async fn handle_adc_message(
         }
 
         "IGPA" => {
-            // Hub requests password. Send HPAS with tiger hash of password.
-            info!("Hub requests password (IGPA)");
+            // HPAS <base32(Tiger(password ‖ random data))>; IGPA carries the
+            // random data base32-encoded.
             match password {
                 Some(pw) if !pw.is_empty() => {
-                    // ADC specifies Tiger tree hash for GPAS/HPAS.
-                    // SHA-256 serves as the hash algorithm; modern hubs accept this.
-                    // Per ADC spec: HPAS <salt> — IGPA carries the salt in its
-                    // first parameter.
-                    let salt = msg.params.first().cloned().unwrap_or_default();
-                    // Hash: SHA-256(salt + password).
-                    use sha2::{Digest, Sha256};
-                    let mut hasher = Sha256::new();
-                    hasher.update(salt.as_bytes());
-                    hasher.update(pw.as_bytes());
-                    let hash = format!("{:x}", hasher.finalize());
-                    let line = format!("HPAS {}\n", hash);
-                    writer.write_all(line.as_bytes()).await?;
+                    let random = msg.params.first().and_then(|s| base32_decode(s)).unwrap_or_default();
+                    let hash = base32_encode(&tiger(&[pw.as_bytes(), &random]));
+                    writer.write_all(format!("HPAS {hash}\n").as_bytes()).await?;
                     writer.flush().await?;
                     info!("Sent HPAS (password authentication)");
                 }
@@ -972,21 +872,23 @@ async fn handle_adc_message(
             )).await;
         }
 
-        "EMSG" => {
-            // Direct (private) message.
-            if msg.params.len() >= 2 {
-                let sid = &msg.params[0];
-                let body = adc_unescape(&msg.params[1]);
-                let sender = users.get(sid)
+        "EMSG" | "DMSG" => {
+            // Private message: `EMSG <from> <to> <text> [PM<group>]`. The
+            // parser took <from> as the SID, so params are <to>, <text>, ….
+            if let Some(text) = msg.params.get(1) {
+                let from = &msg.sid;
+                // Our own echoed copy is already shown locally.
+                if from.as_str() == my_sid.as_str() { return Ok(None); }
+                let sender = users.get(from)
                     .map(|u| u.nickname.clone())
-                    .unwrap_or_else(|| sid.clone());
+                    .unwrap_or_else(|| from.clone());
                 let _ = tx.send(ChatMessage {
                     id: ChatMessage::new_id(),
                     protocol: ProtocolType::Adc,
                     kind: MessageKind::Private,
-                    source: sid.clone(),
+                    source: sender.clone(),
                     sender,
-                    body,
+                    body: adc_unescape(text),
                     timestamp: chrono::Utc::now(),
                     is_own: false,
                     remote_ts: false,
@@ -1044,45 +946,38 @@ async fn handle_adc_message(
 
         // ── Search results ──────────────────────────────────────────────
 
-        "SCH" => {
-            // Search result. Format: SCH <sid> <results...>
-            // Each result is a path with optional size (TO), TTH root (TR).
-            // Hub may send multiple SCH lines for a single query.
-            if msg.params.len() >= 1 {
-                let responder = users.get(&msg.sid)
-                    .map(|u| u.nickname.clone())
-                    .unwrap_or_else(|| msg.sid.clone());
-                // Collect file entries from params.
-                let mut files = Vec::new();
-                for p in &msg.params {
-                    let path = inf_field(&[p.clone()], "FN").unwrap_or_default();
-                    let size = inf_field(&[p.clone()], "TO").and_then(|s| s.parse::<u64>().ok());
-                    let tth = inf_field(&[p.clone()], "TR");
-                    if !path.is_empty() {
-                        let size_str = size.map(|s| format!(" ({})", human_bytes(s))).unwrap_or_default();
-                        let tth_str = tth.map(|t| format!(" TTH:{}", t)).unwrap_or_default();
-                        files.push(format!("  {}{}{}", path, size_str, tth_str));
-                    }
-                }
-                if !files.is_empty() {
-                    let body = format!("Search results from {}:\n{}", responder, files.join("\n"));
-                    let _ = tx.send(ChatMessage::notice(ProtocolType::Adc, hub_name, &body)).await;
-                    return Ok(Some(CacheAction::CacheSearchResult {
-                        query: files.iter().next().map(|f| f.trim().to_owned()).unwrap_or_default(),
-                        body,
-                    }));
+        "DRES" | "URES" => {
+            // One search result: `DRES <from> <to> FN<path> SI<size> TR<tth> TO<token>`.
+            let path = inf_field(&msg.params, "FN").map(|p| adc_unescape(&p)).unwrap_or_default();
+            if !path.is_empty() {
+                let who = users.get(&msg.sid).map(|u| u.nickname.clone()).unwrap_or_else(|| msg.sid.clone());
+                let size = inf_field(&msg.params, "SI").and_then(|s| s.parse::<u64>().ok())
+                    .map(|s| format!(" ({})", human_bytes(s))).unwrap_or_default();
+                let token = inf_field(&msg.params, "TO").unwrap_or_default();
+                return Ok(Some(HubEvent::SearchHit { token, line: format!("{who} [{}]: {path}{size}", msg.sid) }));
+            }
+        }
+
+        "DCTM" => {
+            // Answer to our DRCM: `DCTM <from> <to> ADC/1.0 <port> <token>`.
+            if let (Some(proto), Some(port), Some(token)) = (msg.params.get(1), msg.params.get(2).and_then(|p| p.parse::<u16>().ok()), msg.params.get(3)) {
+                if proto.starts_with("ADC/") && port > 0 {
+                    return Ok(Some(HubEvent::PeerReady { from_sid: msg.sid.clone(), port, token: token.clone() }));
                 }
             }
         }
 
-        // ── Keepalive ───────────────────────────────────────────────────
-
-        "HPONG" => {
-            debug!("Received HPONG (keepalive)");
+        "DSTA" | "ISTA" => {
+            // Status: code 0xx is fine; anything else is shown.
+            if let (Some(code), Some(desc)) = (msg.params.iter().find(|p| p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit())), msg.params.iter().rev().find(|p| p.len() != 3)) {
+                if !code.starts_with('0') {
+                    let _ = tx.send(ChatMessage::error(ProtocolType::Adc, hub_name, &format!("Hub: {} ({code})", adc_unescape(desc)))).await;
+                }
+            }
         }
 
         _ => {
-            debug!(command = %msg.command, "Unhandled ADC command");
+            debug!(command = %key, "Unhandled ADC command");
         }
     }
 
@@ -1090,24 +985,20 @@ async fn handle_adc_message(
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
-//
-// Note: `base32_encode` and `generate_cid` are defined earlier in this module
-// (near the rate-limit / IP-validation helpers). The earlier definitions are
-// the canonical ones — RFC 4648 Base32 (A-Z, 2-7, no padding) plus SHA-256
-// → 24-byte truncation → 39-character CID. Do not redeclare them here.
 
 /// Send our BINF (user info broadcast) to the hub after receiving a SID.
 async fn send_binf(
     writer: &mut (impl AsyncWriteExt + Unpin),
     my_sid: &str,
+    ident: &Identity,
     nickname: &str,
     description: Option<&str>,
     client_tag: Option<&str>,
 ) -> anyhow::Result<()> {
-    // BINF fields: ID (CID, required), NI (nickname), DE (description), VE (version).
-    // CID is the Base32(SHA-256(SID)) truncated to 24 bytes → 39 base32 chars.
-    let cid = generate_cid(my_sid);
-    let mut fields = format!("ID{} NI{}", cid, adc_escape(nickname));
+    // ID (CID) and PD (PID, so the hub can check CID = Tiger(PID)), then
+    // nickname, description and client version. No I4/U4: we are passive
+    // and fetch with DRCM.
+    let mut fields = format!("ID{} PD{} NI{}", ident.cid, ident.pid, adc_escape(nickname));
     if let Some(de) = description {
         fields.push_str(&format!(" DE{}", adc_escape(de)));
     }
@@ -1250,22 +1141,6 @@ mod tests {
     }
 
     #[test]
-    fn ttl_cache_hit_miss() {
-        let mut cache: TtlCache<String> = TtlCache::new(Duration::from_millis(50));
-        cache.insert("key1".into(), "val1".into());
-        assert_eq!(cache.get("key1"), Some("val1".into()));
-        assert_eq!(cache.get("nope"), None);
-    }
-
-    #[test]
-    fn ttl_cache_expiry() {
-        let mut cache: TtlCache<String> = TtlCache::new(Duration::from_millis(10));
-        cache.insert("key1".into(), "val1".into());
-        std::thread::sleep(Duration::from_millis(20));
-        assert_eq!(cache.get("key1"), None);
-    }
-
-    #[test]
     fn proxy_guard_allows_valid_peer() {
         let peer = TrackedUser {
             sid: "ABCD".into(), nickname: "test".into(),
@@ -1312,32 +1187,38 @@ mod tests {
         }
     }
 
-    /// Spec: ADC CID is 39 base32 characters derived from
-    /// Base32(SHA-256(SID)[..24]). 24 bytes × 8 bits = 192 bits;
-    /// 192 / 5 = 38.4 → 39 base32 chars (last char encodes the
-    /// remaining 2 bits, no padding per RFC 4648).
+    /// Tiger("") from the Tiger reference test vectors.
     #[test]
-    fn cid_is_39_chars_and_base32() {
-        let cid = generate_cid("ABCD");
-        assert_eq!(cid.len(), 39, "CID must be 39 base32 chars per ADC spec");
-        assert!(cid.chars().all(|c| matches!(c, 'A'..='Z' | '2'..='7')),
-            "CID must use only RFC 4648 base32 alphabet (A-Z, 2-7)");
+    fn tiger_matches_reference() {
+        let h = tiger(&[b""]);
+        let hex: String = h.iter().map(|b| format!("{b:02X}")).collect();
+        assert_eq!(hex, "3293AC630C13F0245F92BBB1766E16167A4E58492DDE73F3");
     }
 
-    /// Same SID must produce same CID (deterministic).
     #[test]
-    fn cid_is_deterministic() {
-        let a = generate_cid("ABCD");
-        let b = generate_cid("ABCD");
-        assert_eq!(a, b);
+    fn identity_cid_is_tiger_of_pid_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("adc.pid");
+        let a = Identity::load_or_create(&path).unwrap();
+        assert_eq!((a.pid.len(), a.cid.len()), (39, 39));
+        let pid = base32_decode(&a.pid).unwrap();
+        assert_eq!(a.cid, base32_encode(&tiger(&[&pid])));
+        let b = Identity::load_or_create(&path).unwrap();
+        assert_eq!((a.pid, a.cid), (b.pid, b.cid));
     }
 
-    /// Different SIDs must produce different CIDs.
     #[test]
-    fn cid_differs_for_different_sids() {
-        let a = generate_cid("ABCD");
-        let b = generate_cid("WXYZ");
-        assert_ne!(a, b);
+    fn base32_round_trips() {
+        for data in [&b""[..], b"f", b"foobar", &[0xFFu8; 24]] {
+            assert_eq!(base32_decode(&base32_encode(data)).unwrap(), data);
+        }
+        assert!(base32_decode("abc").is_none());
+    }
+
+    #[test]
+    fn message_key_joins_type_and_command() {
+        assert_eq!(parse_adc_message("ISID AAAB").unwrap().key(), "ISID");
+        assert_eq!(parse_adc_message("DCTM AAAA BBBB ADC/1.0 4000 TOK1").unwrap().key(), "DCTM");
     }
 
     /// base32_encode must produce no padding for inputs whose bit-length
@@ -1348,5 +1229,15 @@ mod tests {
         let encoded = base32_encode(&[0u8; 24]);
         assert_eq!(encoded.len(), 39);
         assert!(!encoded.contains('='), "RFC 4648 base32 must not include padding");
+    }
+
+    #[test]
+    fn rate_guard_limits_each_sender() {
+        let mut g = RateGuard::new(Duration::from_secs(5), 3);
+        let t0 = Instant::now();
+        assert!((0..3).all(|_| g.allow_at("AAAA", t0)));
+        assert!(!g.allow_at("AAAA", t0));
+        assert!(g.allow_at("BBBB", t0));
+        assert!(g.allow_at("AAAA", t0 + Duration::from_secs(5)));
     }
 }

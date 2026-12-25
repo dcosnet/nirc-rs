@@ -199,28 +199,6 @@ impl InputThrottle {
             .collect()
     }
 
-    /// Reset the throttle state (e.g. on user request via a `/throttle reset`
-    /// command, or after a long idle period). Public so tests / future
-    /// commands can clear it.
-    pub fn reset(&mut self) {
-        self.recent.clear();
-        self.already_warned = false;
-    }
-
-    /// Read-only access to the current window size (for status display).
-    pub fn window(&self) -> Duration {
-        self.window
-    }
-
-    /// Read-only access to the per-window cap.
-    pub fn max_per_window(&self) -> usize {
-        self.max_per_window
-    }
-
-    /// Read-only access to the per-send cap.
-    pub fn max_per_send(&self) -> usize {
-        self.max_per_send
-    }
 }
 
 #[cfg(test)]

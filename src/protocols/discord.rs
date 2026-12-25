@@ -1,4 +1,4 @@
-//! Discord protocol backend — Phase I.
+//! Discord protocol backend.
 //!
 //! Implements the Discord Gateway (WebSocket) + REST API:
 //! - Bot token authentication (user token supported but discouraged by Discord ToS)
@@ -47,14 +47,6 @@ pub enum DiscordCommand {
     Msg { channel_id: String, body: String },
     /// Send an emote (`/me` — sent as italic text since Discord has no native /me).
     Emote { channel_id: String, body: String },
-    /// Edit a previously sent message.
-    EditMessage { channel_id: String, message_id: String, new_body: String },
-    /// Delete a message.
-    DeleteMessage { channel_id: String, message_id: String },
-    /// React to a message (emoji string, e.g. "🎉" or "thonk:123456").
-    React { channel_id: String, message_id: String, emoji: String },
-    /// Remove a reaction.
-    RemoveReact { channel_id: String, message_id: String, emoji: String },
     /// Join a guild by invite code.
     JoinGuild { invite_code: String },
     /// Leave a guild.
@@ -72,10 +64,8 @@ pub enum DiscordCommand {
 const OP_DISPATCH: u8 = 0;
 const OP_HEARTBEAT: u8 = 1;
 const OP_IDENTIFY: u8 = 2;
-const OP_PRESENCE_UPDATE: u8 = 3;
 const OP_RESUME: u8 = 6;
 const OP_RECONNECT: u8 = 7;
-const OP_REQUEST_GUILD_MEMBERS: u8 = 8;
 const OP_INVALID_SESSION: u8 = 9;
 const OP_HELLO: u8 = 10;
 const OP_HEARTBEAT_ACK: u8 = 11;
@@ -97,10 +87,36 @@ struct GatewayPayload {
 struct Identify {
     token: String,
     properties: IdentifyProperties,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    session_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    seq: Option<u64>,
+    intents: u64,
+}
+
+/// GUILDS | GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT. Message
+/// content is a privileged intent: enable it for the bot in the developer
+/// portal, or the gateway closes with 4014.
+const INTENTS: u64 = 1 | (1 << 9) | (1 << 12) | (1 << 15);
+
+/// The IDENTIFY (new session) or RESUME (known session and sequence)
+/// payload sent after HELLO.
+fn login_payload(token: &str, session_id: Option<&str>, seq: Option<u64>) -> GatewayPayload {
+    let d = match (session_id, seq) {
+        (Some(sid), Some(seq)) => serde_json::to_value(Resume { token: token.to_owned(), session_id: sid.to_owned(), seq }),
+        _ => serde_json::to_value(Identify {
+            token: token.to_owned(),
+            properties: IdentifyProperties { os: std::env::consts::OS, browser: "nirc-rs", device: "nirc-rs" },
+            intents: INTENTS,
+        }),
+    };
+    let op = if session_id.is_some() && seq.is_some() { OP_RESUME } else { OP_IDENTIFY };
+    GatewayPayload { op, d: d.ok(), s: None, t: None }
+}
+
+/// Fail on a non-2xx reply, with Discord's error message when it sent one.
+async fn checked(resp: reqwest::Response) -> anyhow::Result<reqwest::Response> {
+    let status = resp.status();
+    if status.is_success() { return Ok(resp); }
+    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+    let why = body["message"].as_str().unwrap_or("request refused");
+    anyhow::bail!("Discord {}: {}", status.as_u16(), why)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -126,10 +142,6 @@ struct DiscordUser {
     #[serde(default)]
     username: String,
     #[serde(default)]
-    discriminator: String,
-    #[serde(default)]
-    avatar: Option<String>,
-    #[serde(default)]
     bot: bool,
 }
 
@@ -138,13 +150,7 @@ struct DiscordGuild {
     id: String,
     name: String,
     #[serde(default)]
-    icon: Option<String>,
-    #[serde(default)]
-    owner: bool,
-    #[serde(default)]
     channels: Vec<DiscordChannel>,
-    #[serde(default)]
-    members: Vec<DiscordMember>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -160,14 +166,6 @@ struct DiscordChannel {
     // 12 = private thread, 13 = stage channel, 14 = guild directory, 15 = forum
     #[serde(default)]
     guild_id: Option<String>,
-    #[serde(default)]
-    recipient_ids: Vec<String>,
-    #[serde(default)]
-    last_message_id: Option<String>,
-    #[serde(default)]
-    nsfw: bool,
-    #[serde(default)]
-    topic: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -176,14 +174,6 @@ struct DiscordMember {
     user: Option<DiscordUser>,
     #[serde(default)]
     nick: Option<String>,
-    #[serde(default)]
-    roles: Vec<String>,
-    #[serde(default)]
-    joined_at: String,
-    #[serde(default)]
-    deaf: bool,
-    #[serde(default)]
-    mute: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -199,23 +189,13 @@ struct DiscordMessage {
     #[serde(default)]
     member: Option<DiscordMemberPayload>,
     #[serde(default)]
-    mention_everyone: bool,
-    #[serde(default)]
-    mentions: Vec<DiscordUser>,
-    #[serde(default)]
-    referenced_message: Option<Box<DiscordMessage>>,
-    #[serde(default)]
     edited_timestamp: Option<String>,
-    #[serde(default)]
-    webhook_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct DiscordMemberPayload {
     #[serde(default)]
     nick: Option<String>,
-    #[serde(default)]
-    roles: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -271,7 +251,7 @@ impl DiscordState {
                 let mut h = reqwest::header::HeaderMap::new();
                 h.insert("Authorization", reqwest::header::HeaderValue::from_str(&auth_header)
                     .unwrap_or_else(|_| reqwest::header::HeaderValue::from_static("")));
-                h.insert("User-Agent", reqwest::header::HeaderValue::from_static("nirc-rs (https://git.dcos.net/dcosnet/nirc-rs, 0.9.0)"));
+                h.insert("User-Agent", reqwest::header::HeaderValue::from_static(concat!("DiscordBot (https://git.dcos.net/dcosnet/nirc-rs, ", env!("CARGO_PKG_VERSION"), ")")));
                 h
             })
             .build()
@@ -297,6 +277,26 @@ impl DiscordState {
     fn display_name(&self, user_id: &str) -> String {
         self.users.get(user_id).cloned().unwrap_or_else(|| user_id.to_owned())
     }
+
+    /// A tab name (the channel name, `#` optional) or channel id → channel
+    /// id. Unknown names pass through so the API reports them.
+    fn resolve_channel(&self, target: &str) -> String {
+        if self.channels.contains_key(target) { return target.to_owned(); }
+        let name = target.trim_start_matches('#');
+        self.channels.values()
+            .find(|c| c.name.as_deref() == Some(name))
+            .map(|c| c.id.clone())
+            .unwrap_or_else(|| target.to_owned())
+    }
+
+    /// A guild name (case ignored) or id → guild id.
+    fn resolve_guild(&self, target: &str) -> String {
+        if self.guilds.contains_key(target) { return target.to_owned(); }
+        self.guilds.values()
+            .find(|g| g.name.eq_ignore_ascii_case(target))
+            .map(|g| g.id.clone())
+            .unwrap_or_else(|| target.to_owned())
+    }
 }
 
 // ─── REST helpers ─────────────────────────────────────────────────────
@@ -304,7 +304,7 @@ impl DiscordState {
 async fn get_gateway_url(rest: &reqwest::Client, api_base: &str) -> anyhow::Result<String> {
     let url = format!("{}/gateway/bot", api_base.trim_end_matches('/'));
     debug!(%url, "Fetching Discord gateway URL");
-    let resp: serde_json::Value = rest.get(&url).send().await?.json().await?;
+    let resp: serde_json::Value = checked(rest.get(&url).send().await?).await?.json().await?;
     let ws_url = resp["url"].as_str()
         .ok_or_else(|| anyhow::anyhow!("Missing 'url' in gateway response"))?;
     // Discord returns wss://gateway.discord.gg — append ?v=10&encoding=json
@@ -317,48 +317,7 @@ async fn rest_send_message(
 ) -> anyhow::Result<()> {
     let url = format!("{}/channels/{}/messages", state.config.api_base.trim_end_matches('/'), channel_id);
     let body = serde_json::json!({ "content": content });
-    state.rest.post(&url).json(&body).send().await?;
-    Ok(())
-}
-
-async fn rest_edit_message(
-    state: &DiscordState, channel_id: &str, message_id: &str, content: &str,
-) -> anyhow::Result<()> {
-    let url = format!("{}/channels/{}/messages/{}", state.config.api_base.trim_end_matches('/'), channel_id, message_id);
-    let body = serde_json::json!({ "content": content });
-    state.rest.patch(&url).json(&body).send().await?;
-    Ok(())
-}
-
-async fn rest_delete_message(
-    state: &DiscordState, channel_id: &str, message_id: &str,
-) -> anyhow::Result<()> {
-    let url = format!("{}/channels/{}/messages/{}", state.config.api_base.trim_end_matches('/'), channel_id, message_id);
-    state.rest.delete(&url).send().await?;
-    Ok(())
-}
-
-async fn rest_add_reaction(
-    state: &DiscordState, channel_id: &str, message_id: &str, emoji: &str,
-) -> anyhow::Result<()> {
-    let url = format!(
-        "{}/channels/{}/messages/{}/reactions/{}/@me",
-        state.config.api_base.trim_end_matches('/'), channel_id, message_id,
-        urlencoding(emoji),
-    );
-    state.rest.put(&url).send().await?;
-    Ok(())
-}
-
-async fn rest_remove_reaction(
-    state: &DiscordState, channel_id: &str, message_id: &str, emoji: &str,
-) -> anyhow::Result<()> {
-    let url = format!(
-        "{}/channels/{}/messages/{}/reactions/{}/@me",
-        state.config.api_base.trim_end_matches('/'), channel_id, message_id,
-        urlencoding(emoji),
-    );
-    state.rest.delete(&url).send().await?;
+    checked(state.rest.post(&url).json(&body).send().await?).await?;
     Ok(())
 }
 
@@ -367,7 +326,7 @@ async fn rest_join_guild(
 ) -> anyhow::Result<()> {
     let url = format!("{}/invites/{}", state.config.api_base.trim_end_matches('/'), invite_code);
     let body = serde_json::json!({});
-    state.rest.post(&url).json(&body).send().await?;
+    checked(state.rest.post(&url).json(&body).send().await?).await?;
     Ok(())
 }
 
@@ -375,7 +334,7 @@ async fn rest_leave_guild(
     state: &DiscordState, guild_id: &str,
 ) -> anyhow::Result<()> {
     let url = format!("{}/users/@me/guilds/{}", state.config.api_base.trim_end_matches('/'), guild_id);
-    state.rest.delete(&url).send().await?;
+    checked(state.rest.delete(&url).send().await?).await?;
     Ok(())
 }
 
@@ -386,7 +345,7 @@ async fn rest_list_members(
         "{}/guilds/{}/members?limit=100",
         state.config.api_base.trim_end_matches('/'), guild_id,
     );
-    let resp: Vec<DiscordMember> = state.rest.get(&url).send().await?.json().await?;
+    let resp: Vec<DiscordMember> = checked(state.rest.get(&url).send().await?).await?.json().await?;
     let guild_name = state.guilds.get(guild_id)
         .map(|g| g.name.as_str())
         .unwrap_or(guild_id);
@@ -411,7 +370,7 @@ async fn rest_list_servers(
     state: &DiscordState, tx: &mpsc::Sender<ChatMessage>,
 ) -> anyhow::Result<()> {
     let url = format!("{}/users/@me/guilds", state.config.api_base.trim_end_matches('/'));
-    let resp: Vec<serde_json::Value> = state.rest.get(&url).send().await?.json().await?;
+    let resp: Vec<serde_json::Value> = checked(state.rest.get(&url).send().await?).await?.json().await?;
     if resp.is_empty() {
         let _ = tx.send(ChatMessage::notice(ProtocolType::Discord, "Status", "No guilds.")).await;
     } else {
@@ -427,20 +386,6 @@ async fn rest_list_servers(
     Ok(())
 }
 
-/// Minimal URL-encoding for emoji (replaces non-alphanumeric with %XX).
-fn urlencoding(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        if ch.is_alphanumeric() || ch == '-' || ch == '_' {
-            out.push(ch);
-        } else {
-            for byte in ch.encode_utf8(&mut [0u8; 4]).as_bytes() {
-                out.push_str(&format!("%{:02X}", byte));
-            }
-        }
-    }
-    out
-}
 
 // ─── Event dispatch ───────────────────────────────────────────────────
 
@@ -481,7 +426,7 @@ async fn handle_dispatch(
             // Emit token persistence notice (intercepted by main.rs).
             let _ = tx.send(ChatMessage::notice(
                 ProtocolType::Discord, "Status",
-                &format!("[discord-session] session_id={} user_id={}", ready.session_id, ready.user.id),
+                &format!("[discord-session] session_id={} user_id={} sequence={}", ready.session_id, ready.user.id, state.seq.unwrap_or(0)),
             )).await;
         }
 
@@ -513,8 +458,9 @@ async fn handle_dispatch(
                 .unwrap_or(false);
             if is_own { return; } // Don't echo own messages.
 
-            let author = msg.author.as_ref()
-                .map(|a| state.display_name(&a.id))
+            // The server nickname when the member has one, else the cached name.
+            let author = msg.member.as_ref().and_then(|m| m.nick.clone())
+                .or_else(|| msg.author.as_ref().map(|a| state.display_name(&a.id)))
                 .unwrap_or_else(|| "Unknown".into());
             let source = msg.guild_id.as_deref()
                 .or_else(|| state.channels.get(&msg.channel_id).and_then(|c| c.guild_id.as_deref()))
@@ -655,14 +601,6 @@ pub async fn run_discord(
     info!("Discord WebSocket connected");
     let (mut ws_write, mut ws_read) = ws_stream.split();
 
-    // Send a session persistence notice early so main.rs can intercept.
-    if let (Some(sid), Some(uid)) = (&state.session_id, state.self_user.as_ref().map(|u| &u.id)) {
-        let _ = state.config.tx.send(ChatMessage::notice(
-            ProtocolType::Discord, "Status",
-            &format!("[discord-session] session_id={} user_id={}", sid, uid),
-        )).await;
-    }
-
     let tx = state.config.tx.clone();
     let mut heartbeat_timer = tokio::time::interval(std::time::Duration::from_millis(state.heartbeat_interval));
 
@@ -706,6 +644,11 @@ pub async fn run_discord(
                                         use futures::SinkExt;
                                         let _ = ws_write.send(tokio_tungstenite::tungstenite::Message::Text(json)).await;
                                         state.heartbeat_acked = false;
+                                    }
+                                    let login = login_payload(&state.auth_header, state.session_id.as_deref(), state.seq);
+                                    if let Ok(json) = serde_json::to_string(&login) {
+                                        use futures::SinkExt;
+                                        let _ = ws_write.send(tokio_tungstenite::tungstenite::Message::Text(json)).await;
                                     }
                                 }
                             }
@@ -776,34 +719,16 @@ pub async fn run_discord(
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(DiscordCommand::Msg { channel_id, body }) => {
+                        let channel_id = state.resolve_channel(&channel_id);
                         if let Err(e) = rest_send_message(&state, &channel_id, &body).await {
                             let _ = tx.send(ChatMessage::error(ProtocolType::Discord, &channel_id, &e.to_string())).await;
                         }
                     }
                     Some(DiscordCommand::Emote { channel_id, body }) => {
+                        let channel_id = state.resolve_channel(&channel_id);
                         // Discord has no native /me; send as *italic text*.
                         let emote_body = format!("*{}*", body);
                         if let Err(e) = rest_send_message(&state, &channel_id, &emote_body).await {
-                            let _ = tx.send(ChatMessage::error(ProtocolType::Discord, &channel_id, &e.to_string())).await;
-                        }
-                    }
-                    Some(DiscordCommand::EditMessage { channel_id, message_id, new_body }) => {
-                        if let Err(e) = rest_edit_message(&state, &channel_id, &message_id, &new_body).await {
-                            let _ = tx.send(ChatMessage::error(ProtocolType::Discord, &channel_id, &e.to_string())).await;
-                        }
-                    }
-                    Some(DiscordCommand::DeleteMessage { channel_id, message_id }) => {
-                        if let Err(e) = rest_delete_message(&state, &channel_id, &message_id).await {
-                            let _ = tx.send(ChatMessage::error(ProtocolType::Discord, &channel_id, &e.to_string())).await;
-                        }
-                    }
-                    Some(DiscordCommand::React { channel_id, message_id, emoji }) => {
-                        if let Err(e) = rest_add_reaction(&state, &channel_id, &message_id, &emoji).await {
-                            let _ = tx.send(ChatMessage::error(ProtocolType::Discord, &channel_id, &e.to_string())).await;
-                        }
-                    }
-                    Some(DiscordCommand::RemoveReact { channel_id, message_id, emoji }) => {
-                        if let Err(e) = rest_remove_reaction(&state, &channel_id, &message_id, &emoji).await {
                             let _ = tx.send(ChatMessage::error(ProtocolType::Discord, &channel_id, &e.to_string())).await;
                         }
                     }
@@ -818,6 +743,7 @@ pub async fn run_discord(
                         }
                     }
                     Some(DiscordCommand::LeaveGuild { guild_id }) => {
+                        let guild_id = state.resolve_guild(&guild_id);
                         if let Err(e) = rest_leave_guild(&state, &guild_id).await {
                             let _ = tx.send(ChatMessage::error(ProtocolType::Discord, "Status", &e.to_string())).await;
                         } else {
@@ -832,6 +758,7 @@ pub async fn run_discord(
                         }
                     }
                     Some(DiscordCommand::Members { guild_id }) => {
+                        let guild_id = state.resolve_guild(&guild_id);
                         if let Err(e) = rest_list_members(&state, &guild_id, &tx).await {
                             let _ = tx.send(ChatMessage::error(ProtocolType::Discord, &guild_id, &e.to_string())).await;
                         }
@@ -863,14 +790,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn urlencoding_basic() {
-        assert_eq!(urlencoding("hello"), "hello");
-        assert_eq!(urlencoding("🎉"), "%F0%9F%8E%89");
-        assert_eq!(urlencoding("a b"), "a%20b");
-        assert_eq!(urlencoding("test_123"), "test_123");
-    }
-
-    #[test]
     fn gateway_payload_serialize() {
         let p = GatewayPayload {
             op: OP_HEARTBEAT,
@@ -884,21 +803,31 @@ mod tests {
     }
 
     #[test]
-    fn identify_serialize() {
-        let id = Identify {
-            token: "test_token".into(),
-            properties: IdentifyProperties {
-                os: "Linux",
-                browser: "nirc-rs",
-                device: "nirc-rs",
-            },
-            session_id: Some("sess123".into()),
-            seq: Some(99),
-        };
-        let json = serde_json::to_string(&id).unwrap();
-        assert!(json.contains("\"token\":\"test_token\""));
-        assert!(json.contains("\"session_id\":\"sess123\""));
-        assert!(json.contains("\"seq\":99"));
+    fn login_identifies_then_resumes() {
+        let fresh = login_payload("Bot t", None, None);
+        assert_eq!(fresh.op, OP_IDENTIFY);
+        let d = fresh.d.unwrap();
+        assert_eq!((d["token"].as_str(), d["intents"].as_u64()), (Some("Bot t"), Some(37377)));
+        let again = login_payload("Bot t", Some("sess123"), Some(99));
+        assert_eq!(again.op, OP_RESUME);
+        let d = again.d.unwrap();
+        assert_eq!((d["session_id"].as_str(), d["seq"].as_u64()), (Some("sess123"), Some(99)));
+        assert_eq!(login_payload("Bot t", Some("s"), None).op, OP_IDENTIFY);
+    }
+
+    #[test]
+    fn tab_names_resolve_to_ids() {
+        let mut state = DiscordState::new(DiscordConfig {
+            api_base: "https://discord.com/api/v10".into(), bot_token: "t".into(),
+            session_id: None, sequence: None, tx: tokio::sync::mpsc::channel(1).0,
+        });
+        state.channels.insert("111".into(), DiscordChannel {
+            id: "111".into(), name: Some("general".into()), channel_type: 0, guild_id: Some("9".into()),
+        });
+        assert_eq!(state.resolve_channel("general"), "111");
+        assert_eq!(state.resolve_channel("#general"), "111");
+        assert_eq!(state.resolve_channel("111"), "111");
+        assert_eq!(state.resolve_channel("elsewhere"), "elsewhere");
     }
 
     #[test]
@@ -959,10 +888,6 @@ mod tests {
             name: None,
             channel_type: 1, // DM
             guild_id: None,
-            recipient_ids: vec![],
-            last_message_id: None,
-            nsfw: false,
-            topic: None,
         };
         state.channels.insert("ch1".into(), dm_ch.clone());
         assert!(is_dm_channel("ch1", &state));

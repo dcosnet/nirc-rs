@@ -1,27 +1,39 @@
-//! Multi-protocol dispatcher — Phase 8.
+//! Multi-protocol dispatcher.
 
 use crate::config::ServerEntry;
 use crate::core::command::Command;
 use crate::core::message::ChatMessage;
 use crate::core::protocol::ProtocolType;
-use crate::protocols::{adc::{self, AdcCommand, AdcConfig}, discord::{self, DiscordCommand, DiscordConfig}, irc::{self, IrcCommand, IrcConfig}, matrix::{self, MatrixCommand, MatrixConfig}, stout::{self, StoutCommand, StoutConfig}, spacebar::{self, SpacebarCommand, SpacebarConfig}, nerimity::{self, NerimityCommand, NerimityConfig}};
+// Protocol imports are gated by cargo features. Each protocol module is
+// only available when its feature is enabled. IRC is always available.
+use crate::protocols::irc::{self, IrcCommand, IrcConfig};
+#[cfg(feature = "adc")]
+use crate::protocols::adc::{self, AdcCommand, AdcConfig};
+#[cfg(feature = "discord")]
+use crate::protocols::discord::{self, DiscordCommand, DiscordConfig};
+#[cfg(feature = "matrix")]
+use crate::protocols::matrix::{self, MatrixCommand, MatrixConfig};
+#[cfg(feature = "stoat")]
+use crate::protocols::stoat::{self, StoatCommand, StoatConfig};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info};
 
-pub struct ProtocolHandle { pub protocol: ProtocolType, pub server: String, pub cmd_tx: mpsc::Sender<ProtocolCommand> }
+pub struct ProtocolHandle { pub protocol: ProtocolType, pub cmd_tx: mpsc::Sender<ProtocolCommand> }
 
 #[derive(Debug)]
 pub enum ProtocolCommand {
     Irc(IrcCommand),
+    #[cfg(feature = "adc")]
     Adc(AdcCommand),
+    #[cfg(feature = "matrix")]
     Matrix(MatrixCommand),
+    #[cfg(feature = "discord")]
     Discord(DiscordCommand),
-    Stout(StoutCommand),
-    Spacebar(SpacebarCommand),
-    Nerimity(NerimityCommand),
+    #[cfg(feature = "stoat")]
+    Stoat(StoatCommand),
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +68,10 @@ pub struct Dispatcher {
     /// Shared flag: when false, IRC JOIN/PART/QUIT/KICK notices are suppressed.
     /// Toggled by Ctrl-V in the UI.
     pub show_join_quit: Arc<AtomicBool>,
+    /// Where IRC connections report DCC transfers (the UI's transfer list).
+    dcc_tx: Option<mpsc::UnboundedSender<crate::protocols::DccEvent>>,
+    /// Folder for ADC downloads (`[transfers] download_dir`).
+    download_dir: std::path::PathBuf,
 }
 
 impl Dispatcher {
@@ -75,6 +91,8 @@ impl Dispatcher {
             discord_tokens: HashMap::new(),
             server_entries: Vec::new(),
             show_join_quit: Arc::new(AtomicBool::new(true)),
+            dcc_tx: None,
+            download_dir: crate::config::TransferConfig::default().download_path(),
         }
     }
 
@@ -88,21 +106,19 @@ impl Dispatcher {
         self.discord_tokens = tokens;
     }
 
-    /// Set the current tab protocol (called from the UI layer).
-    pub fn set_current_tab_protocol(&mut self, protocol: Option<ProtocolType>) {
-        self.current_tab_protocol = protocol;
-    }
-
     /// set the configured server entries (call once at startup).
     pub fn set_server_entries(&mut self, entries: Vec<ServerEntry>) {
         self.server_entries = entries;
     }
-    pub fn message_sender(&self) -> mpsc::Sender<ChatMessage> { self.msg_tx.clone() }
-
-    /// Set the current tab source context (called from the UI layer).
-    pub fn set_current_tab_source(&mut self, source: Option<String>) {
-        self.current_tab_source = source;
+    /// Route DCC transfer events from IRC connections made after this call.
+    pub fn set_dcc_events(&mut self, tx: mpsc::UnboundedSender<crate::protocols::DccEvent>) {
+        self.dcc_tx = Some(tx);
     }
+    /// Folder ADC downloads are saved to.
+    pub fn set_download_dir(&mut self, dir: std::path::PathBuf) {
+        self.download_dir = dir;
+    }
+    pub fn message_sender(&self) -> mpsc::Sender<ChatMessage> { self.msg_tx.clone() }
 
     /// Dispatch an IRC-specific command. Guard: silently skip if IRC is not connected.
     /// Thin wrapper over `send_to_protocol` to keep the ~20 IRC command arms concise.
@@ -118,12 +134,14 @@ impl Dispatcher {
     pub async fn connect(&mut self, protocol: ProtocolType, server: &str) -> anyhow::Result<()> {
         match protocol {
             ProtocolType::Irc => self.connect_irc(server).await,
+            #[cfg(feature = "adc")]
             ProtocolType::Adc => self.connect_adc(server).await,
+            #[cfg(feature = "matrix")]
             ProtocolType::Matrix => self.connect_matrix(server).await,
+            #[cfg(feature = "discord")]
             ProtocolType::Discord => self.connect_discord(server).await,
-            ProtocolType::Stout => self.connect_stout(server).await,
-            ProtocolType::Spacebar => self.connect_spacebar(server).await,
-            ProtocolType::Nerimity => self.connect_nerimity(server).await,
+            #[cfg(feature = "stoat")]
+            ProtocolType::Stoat => self.connect_stoat(server).await,
         }
     }
 
@@ -148,6 +166,7 @@ impl Dispatcher {
         // 6667 without. If the server string matches a configured ServerEntry,
         // use its TLS/SASL/password/auto_join settings.
         let entry = self.server_entries.iter().find(|e| e.name == server || e.address == server).cloned();
+        let dcc_ip = entry.as_ref().and_then(|e| e.extra.get("dcc_ip")).and_then(|s| s.parse().ok());
         let (host, port, use_tls, password, channels, client_cert, client_key,
              sasl_mechanism, sasl_username, sasl_password, sasl_client_cert, auto_reconnect) = if let Some(e) = entry {
             let (h, p) = split_host_port(&e.address, if e.tls { 6697 } else { 6667 });
@@ -179,17 +198,19 @@ impl Dispatcher {
             sasl_mechanism, sasl_username, sasl_password,
             sasl_client_cert,
             auto_reconnect,
-            transfer_tx: None,
+            transfer_tx: self.dcc_tx.clone(),
+            dcc_ip,
             show_join_quit: self.show_join_quit.clone(),
         };
         let server_owned = server.to_owned();
         tokio::spawn(async move { match irc::run_irc(config, irc_cmd_rx).await { Ok(()) => info!(%server_owned, "IRC closed"), Err(e) => error!(%server_owned, %e, "IRC error") } });
         self.protocol_channels.insert(ProtocolType::Irc, proto_tx.clone());
-        self.handles.push(ProtocolHandle { protocol: ProtocolType::Irc, server: server.to_owned(), cmd_tx: proto_tx });
+        self.handles.push(ProtocolHandle { protocol: ProtocolType::Irc, cmd_tx: proto_tx });
         let _ = self.event_tx.send(DispatcherEvent::ProtocolConnected { protocol: ProtocolType::Irc, server: server.to_owned() }).await;
         Ok(())
     }
 
+    #[cfg(feature = "adc")]
     async fn connect_adc(&mut self, server: &str) -> anyhow::Result<()> {
         let (proto_tx, mut proto_rx) = mpsc::channel::<ProtocolCommand>(64);
         let (adc_cmd_tx, adc_cmd_rx) = mpsc::channel::<AdcCommand>(64);
@@ -216,17 +237,19 @@ impl Dispatcher {
             hub_host, hub_port, nickname,
             description,
             password,
-            client_tag: Some("nirc-rs/0.9.0".to_owned()),
+            client_tag: Some(concat!("nirc-rs/", env!("CARGO_PKG_VERSION")).to_owned()),
+            download_dir: self.download_dir.clone(),
             tx: self.msg_tx.clone(),
         };
         let server_owned = server.to_owned();
         tokio::spawn(async move { match adc::run_adc(config, adc_cmd_rx).await { Ok(()) => info!(%server_owned, "ADC closed"), Err(e) => error!(%server_owned, %e, "ADC error") } });
         self.protocol_channels.insert(ProtocolType::Adc, proto_tx.clone());
-        self.handles.push(ProtocolHandle { protocol: ProtocolType::Adc, server: server.to_owned(), cmd_tx: proto_tx });
+        self.handles.push(ProtocolHandle { protocol: ProtocolType::Adc, cmd_tx: proto_tx });
         let _ = self.event_tx.send(DispatcherEvent::ProtocolConnected { protocol: ProtocolType::Adc, server: server.to_owned() }).await;
         Ok(())
     }
 
+    #[cfg(feature = "matrix")]
     async fn connect_matrix(&mut self, homeserver: &str) -> anyhow::Result<()> {
         let (proto_tx, mut proto_rx) = mpsc::channel::<ProtocolCommand>(64);
         let (matrix_cmd_tx, matrix_cmd_rx) = mpsc::channel::<MatrixCommand>(64);
@@ -320,7 +343,7 @@ impl Dispatcher {
             })
             .map_err(|e| anyhow::anyhow!("Failed to spawn Matrix thread: {}", e))?;
         self.protocol_channels.insert(ProtocolType::Matrix, proto_tx.clone());
-        self.handles.push(ProtocolHandle { protocol: ProtocolType::Matrix, server: homeserver.to_owned(), cmd_tx: proto_tx.clone() });
+        self.handles.push(ProtocolHandle { protocol: ProtocolType::Matrix, cmd_tx: proto_tx.clone() });
 
         // Send auto-join commands after the thread is running.
         for room in &auto_join_rooms {
@@ -336,71 +359,36 @@ impl Dispatcher {
         Ok(())
     }
 
-    // NOTE: connect_bitchat() was removed in 0.10.2. See NOTICES.md.
-
-    /// Connect Stout (Discord-API-compatible self-hosted platform).
-    async fn connect_stout(&mut self, server: &str) -> anyhow::Result<()> {
+    /// Connect Stoat (stoat.chat or a self-hosted instance). Server entry
+    /// keys: `api_base` (default the public instance), and `bot_token` or
+    /// `session_token`.
+    #[cfg(feature = "stoat")]
+    async fn connect_stoat(&mut self, server: &str) -> anyhow::Result<()> {
         let (proto_tx, mut proto_rx) = mpsc::channel::<ProtocolCommand>(64);
-        let (cmd_tx, cmd_rx) = mpsc::channel::<StoutCommand>(64);
+        let (cmd_tx, cmd_rx) = mpsc::channel::<StoatCommand>(64);
         tokio::spawn(async move {
-            while let Some(ProtocolCommand::Stout(cmd)) = proto_rx.recv().await {
+            while let Some(ProtocolCommand::Stoat(cmd)) = proto_rx.recv().await {
                 if cmd_tx.send(cmd).await.is_err() { break; }
             }
         });
         let entry = self.server_entries.iter().find(|e| e.name == server || e.address == server).cloned();
-        let api_base = entry.as_ref().and_then(|e| e.extra.get("api_base").cloned()).unwrap_or_else(|| "https://stout.example.com/api".to_owned());
-        let bot_token = entry.as_ref().and_then(|e| e.extra.get("bot_token").cloned()).unwrap_or_default();
-        let config = StoutConfig { api_base, bot_token, session_id: None, sequence: None, tx: self.msg_tx.clone() };
+        let extra = |k: &str| entry.as_ref().and_then(|e| e.extra.get(k).cloned()).filter(|v| !v.is_empty());
+        let api_base = extra("api_base").unwrap_or_else(|| stoat::DEFAULT_API_BASE.to_owned());
+        let (token, bot) = match (extra("bot_token"), extra("session_token")) {
+            (Some(t), _) => (t, true),
+            (None, Some(t)) => (t, false),
+            (None, None) => anyhow::bail!("server {server}: set bot_token or session_token for Stoat"),
+        };
+        let config = StoatConfig { api_base, token, bot, tx: self.msg_tx.clone() };
         let srv = server.to_owned();
-        tokio::spawn(async move { match stout::run_stout(config, cmd_rx).await { Ok(()) => info!(%srv, "Stout disconnected"), Err(e) => error!(%srv, %e, "Stout error") } });
-        self.protocol_channels.insert(ProtocolType::Stout, proto_tx.clone());
-        self.handles.push(ProtocolHandle { protocol: ProtocolType::Stout, server: server.to_owned(), cmd_tx: proto_tx });
-        let _ = self.event_tx.send(DispatcherEvent::ProtocolConnected { protocol: ProtocolType::Stout, server: server.to_owned() }).await;
+        tokio::spawn(async move { match stoat::run_stoat(config, cmd_rx).await { Ok(()) => info!(%srv, "Stoat disconnected"), Err(e) => error!(%srv, %e, "Stoat error") } });
+        self.protocol_channels.insert(ProtocolType::Stoat, proto_tx.clone());
+        self.handles.push(ProtocolHandle { protocol: ProtocolType::Stoat, cmd_tx: proto_tx });
+        let _ = self.event_tx.send(DispatcherEvent::ProtocolConnected { protocol: ProtocolType::Stoat, server: server.to_owned() }).await;
         Ok(())
     }
 
-    /// Connect Spacebar (Discord-API-compatible self-hosted platform).
-    async fn connect_spacebar(&mut self, server: &str) -> anyhow::Result<()> {
-        let (proto_tx, mut proto_rx) = mpsc::channel::<ProtocolCommand>(64);
-        let (cmd_tx, cmd_rx) = mpsc::channel::<SpacebarCommand>(64);
-        tokio::spawn(async move {
-            while let Some(ProtocolCommand::Spacebar(cmd)) = proto_rx.recv().await {
-                if cmd_tx.send(cmd).await.is_err() { break; }
-            }
-        });
-        let entry = self.server_entries.iter().find(|e| e.name == server || e.address == server).cloned();
-        let api_base = entry.as_ref().and_then(|e| e.extra.get("api_base").cloned()).unwrap_or_else(|| "https://spacebar.example.com/api".to_owned());
-        let bot_token = entry.as_ref().and_then(|e| e.extra.get("bot_token").cloned()).unwrap_or_default();
-        let config = SpacebarConfig { api_base, bot_token, session_id: None, sequence: None, tx: self.msg_tx.clone() };
-        let srv = server.to_owned();
-        tokio::spawn(async move { match spacebar::run_spacebar(config, cmd_rx).await { Ok(()) => info!(%srv, "Spacebar disconnected"), Err(e) => error!(%srv, %e, "Spacebar error") } });
-        self.protocol_channels.insert(ProtocolType::Spacebar, proto_tx.clone());
-        self.handles.push(ProtocolHandle { protocol: ProtocolType::Spacebar, server: server.to_owned(), cmd_tx: proto_tx });
-        let _ = self.event_tx.send(DispatcherEvent::ProtocolConnected { protocol: ProtocolType::Spacebar, server: server.to_owned() }).await;
-        Ok(())
-    }
-
-    /// Connect Nerimity (custom REST+WS chat platform).
-    async fn connect_nerimity(&mut self, server: &str) -> anyhow::Result<()> {
-        let (proto_tx, mut proto_rx) = mpsc::channel::<ProtocolCommand>(64);
-        let (cmd_tx, cmd_rx) = mpsc::channel::<NerimityCommand>(64);
-        tokio::spawn(async move {
-            while let Some(ProtocolCommand::Nerimity(cmd)) = proto_rx.recv().await {
-                if cmd_tx.send(cmd).await.is_err() { break; }
-            }
-        });
-        let entry = self.server_entries.iter().find(|e| e.name == server || e.address == server).cloned();
-        let api_base = entry.as_ref().and_then(|e| e.extra.get("api_base").cloned()).unwrap_or_else(|| "https://nerimity.example.com/api".to_owned());
-        let token = entry.as_ref().and_then(|e| e.extra.get("bot_token").cloned()).unwrap_or_default();
-        let config = NerimityConfig { api_base, token, tx: self.msg_tx.clone() };
-        let srv = server.to_owned();
-        tokio::spawn(async move { match nerimity::run_nerimity(config, cmd_rx).await { Ok(()) => info!(%srv, "Nerimity disconnected"), Err(e) => error!(%srv, %e, "Nerimity error") } });
-        self.protocol_channels.insert(ProtocolType::Nerimity, proto_tx.clone());
-        self.handles.push(ProtocolHandle { protocol: ProtocolType::Nerimity, server: server.to_owned(), cmd_tx: proto_tx });
-        let _ = self.event_tx.send(DispatcherEvent::ProtocolConnected { protocol: ProtocolType::Nerimity, server: server.to_owned() }).await;
-        Ok(())
-    }
-
+    #[cfg(feature = "discord")]
     async fn connect_discord(&mut self, server: &str) -> anyhow::Result<()> {
         let (proto_tx, mut proto_rx) = mpsc::channel::<ProtocolCommand>(64);
         let (dsc_cmd_tx, dsc_cmd_rx) = mpsc::channel::<DiscordCommand>(64);
@@ -446,7 +434,6 @@ impl Dispatcher {
         self.protocol_channels.insert(ProtocolType::Discord, proto_tx.clone());
         self.handles.push(ProtocolHandle {
             protocol: ProtocolType::Discord,
-            server: server.to_owned(),
             cmd_tx: proto_tx,
         });
         let _ = self.event_tx.send(DispatcherEvent::ProtocolConnected {
@@ -465,7 +452,9 @@ impl Dispatcher {
             }
             Command::Disconnect { protocol } => {
                 if let Some(proto) = protocol {
-                    self.send_to_protocol(proto, |p| Self::quit_for(p)).await;
+                    for h in self.handles.iter().filter(|h| h.protocol == proto) {
+                        let _ = h.cmd_tx.send(Self::quit_for(proto)).await;
+                    }
                     // Clean up state so the dispatcher doesn't keep routing
                     // to a dead handle. Without this, the demux task + the
                     // protocol backend task leak forever, and every subsequent
@@ -482,13 +471,19 @@ impl Dispatcher {
                 // Step-down dispatch: Matrix room aliases start with '!' or '#',
                 // and only when the current tab is Matrix. Everything else routes
                 // to IRC. Single decision point — no nested if-let.
+                #[cfg(feature = "matrix")]
                 let routes_to_matrix = channel.starts_with('!')
                     || (channel.starts_with('#')
                         && self.current_tab_protocol == Some(ProtocolType::Matrix));
+                #[cfg(not(feature = "matrix"))]
+                let routes_to_matrix = false;
                 if routes_to_matrix {
-                    self.send_to_protocol(ProtocolType::Matrix, move |_|
-                        ProtocolCommand::Matrix(MatrixCommand::JoinRoom { room_id_or_alias: channel })
-                    ).await;
+                    #[cfg(feature = "matrix")]
+                    {
+                        self.send_to_protocol(ProtocolType::Matrix, move |_|
+                            ProtocolCommand::Matrix(MatrixCommand::JoinRoom { room_id_or_alias: channel })
+                        ).await;
+                    }
                 } else {
                     self.send_to_protocol(ProtocolType::Irc, move |_|
                         ProtocolCommand::Irc(IrcCommand::Join(channel))
@@ -499,12 +494,19 @@ impl Dispatcher {
                 // Step-down dispatch: Matrix uses LeaveRoom with a room ID;
                 // IRC uses Part with a channel name. The current tab protocol
                 // selects the backend.
-                if self.current_tab_protocol == Some(ProtocolType::Matrix) {
-                    let room_id = self.current_channel();
-                    if !room_id.is_empty() {
-                        self.send_to_protocol(ProtocolType::Matrix, move |_|
-                            ProtocolCommand::Matrix(MatrixCommand::LeaveRoom { room_id })
-                        ).await;
+                #[cfg(feature = "matrix")]
+                let is_matrix = self.current_tab_protocol == Some(ProtocolType::Matrix);
+                #[cfg(not(feature = "matrix"))]
+                let is_matrix = false;
+                if is_matrix {
+                    #[cfg(feature = "matrix")]
+                    {
+                        let room_id = self.current_channel();
+                        if !room_id.is_empty() {
+                            self.send_to_protocol(ProtocolType::Matrix, move |_|
+                                ProtocolCommand::Matrix(MatrixCommand::LeaveRoom { room_id })
+                            ).await;
+                        }
                     }
                 } else {
                     self.send_to_protocol(ProtocolType::Irc, move |_|
@@ -514,15 +516,17 @@ impl Dispatcher {
             }
             Command::Msg { target, body } => {
                 // Resolve protocol from tab ID prefix ("TAG:source") or current tab context.
-                // Lookup table replaces cascading if/else — single dispatch point.
-                const TAG_MAP: &[(&str, ProtocolType)] = &[
+                // Build the tag map at runtime from the enabled protocols.
+                let tag_map: &[(&str, ProtocolType)] = &[
                     ("IRC", ProtocolType::Irc),
+                    #[cfg(feature = "matrix")]
                     ("Mtx", ProtocolType::Matrix),
+                    #[cfg(feature = "adc")]
                     ("ADC", ProtocolType::Adc),
+                    #[cfg(feature = "discord")]
                     ("Dsc", ProtocolType::Discord),
-                    ("Sto", ProtocolType::Stout),
-                    ("Spc", ProtocolType::Spacebar),
-                    ("Ner", ProtocolType::Nerimity),
+                    #[cfg(feature = "stoat")]
+                    ("Sto", ProtocolType::Stoat),
                 ];
                 // Split on the first ':' to separate the protocol tag from the
                 // real target. The real target is what gets sent to the protocol
@@ -531,7 +535,7 @@ impl Dispatcher {
                 // server rejects as an invalid channel name.
                 let (target_proto, real_target) = match target.split_once(':') {
                     Some((prefix, rest)) => {
-                        let proto = TAG_MAP.iter()
+                        let proto = tag_map.iter()
                             .find(|(t, _)| *t == prefix)
                             .map(|(_, p)| *p);
                         (proto, rest.to_owned())
@@ -545,26 +549,31 @@ impl Dispatcher {
                 let body = body.clone();
                 self.send_to_protocol(proto, move |prot| match prot {
                     ProtocolType::Irc => ProtocolCommand::Irc(IrcCommand::Msg { target: target.clone(), body: body.clone() }),
+                    #[cfg(feature = "matrix")]
                     ProtocolType::Matrix => ProtocolCommand::Matrix(MatrixCommand::Msg { room_id: target.clone(), body: body.clone() }),
+                    #[cfg(feature = "adc")]
                     ProtocolType::Adc => ProtocolCommand::Adc(AdcCommand::Msg { target_sid: target.clone(), body: body.clone() }),
+                    #[cfg(feature = "discord")]
                     ProtocolType::Discord => ProtocolCommand::Discord(DiscordCommand::Msg { channel_id: target.clone(), body: body.clone() }),
-                    ProtocolType::Stout => ProtocolCommand::Stout(StoutCommand::Msg { channel_id: target.clone(), body: body.clone() }),
-                    ProtocolType::Spacebar => ProtocolCommand::Spacebar(SpacebarCommand::Msg { channel_id: target.clone(), body: body.clone() }),
-                    ProtocolType::Nerimity => ProtocolCommand::Nerimity(NerimityCommand::Msg { channel_id: target.clone(), body: body.clone() }),
+                    #[cfg(feature = "stoat")]
+                    ProtocolType::Stoat => ProtocolCommand::Stoat(StoatCommand::Msg { channel_id: target.clone(), body: body.clone() }),
                 }).await;
             }
             Command::Me { body } => {
                 // Route /me to whichever protocol owns the active tab.
                 let target = self.current_channel();
                 let body = body.clone();
+                #[cfg(feature = "adc")]
                 let nickname = self.nickname.clone();
                 self.send_to_current_protocol(move |prot| match prot {
                     ProtocolType::Irc => ProtocolCommand::Irc(IrcCommand::Me { target: target.clone(), body: body.clone() }),
+                    #[cfg(feature = "matrix")]
                     ProtocolType::Matrix => ProtocolCommand::Matrix(MatrixCommand::Emote { room_id: target.clone(), body }),
+                    #[cfg(feature = "discord")]
                     ProtocolType::Discord => ProtocolCommand::Discord(DiscordCommand::Emote { channel_id: target.clone(), body }),
-                    ProtocolType::Stout => ProtocolCommand::Stout(StoutCommand::Emote { channel_id: target.clone(), body }),
-                    ProtocolType::Spacebar => ProtocolCommand::Spacebar(SpacebarCommand::Emote { channel_id: target.clone(), body }),
-                    ProtocolType::Nerimity => ProtocolCommand::Nerimity(NerimityCommand::Emote { channel_id: target.clone(), body }),
+                    #[cfg(feature = "stoat")]
+                    ProtocolType::Stoat => ProtocolCommand::Stoat(StoatCommand::Emote { channel_id: target.clone(), body }),
+                    #[cfg(feature = "adc")]
                     ProtocolType::Adc => ProtocolCommand::Adc(AdcCommand::Msg { target_sid: target.clone(), body: format!("* {} {}", nickname, body) }),
                 }).await;
             }
@@ -642,9 +651,8 @@ impl Dispatcher {
             }
             Command::Notice { target, message } => { self.send_irc(IrcCommand::Notice { target, message }).await; }
             Command::Raw { line } => { self.send_irc(IrcCommand::Raw { line }).await; }
-            Command::Quote { line } => { self.send_irc(IrcCommand::Raw { line }).await; }
 
-            // --- 0.1.2: B5 operator commands ---
+            // --- operator commands ---
             Command::Oper { name, password } => { self.send_irc(IrcCommand::Oper { name, password }).await; }
             Command::Kill { nick, reason } => { self.send_irc(IrcCommand::Kill { nick, reason }).await; }
             Command::Kline { mask, duration, reason } => { self.send_irc(IrcCommand::Kline { mask, duration, reason }).await; }
@@ -656,18 +664,18 @@ impl Dispatcher {
                 self.send_irc(IrcCommand::Monitor { subcmd, targets }).await;
             }
 
-            // --- 0.1.2: B7 utility commands (handled locally in UI; dispatcher no-op) ---
+            // --- utility commands (handled locally in UI; dispatcher no-op) ---
             Command::Set { .. } | Command::Get { .. }
             | Command::Alias { .. } | Command::Unalias { .. }
             | Command::Bind { .. } | Command::Unbind { .. }
             | Command::Eval { .. } | Command::Source { .. }
             | Command::Load { .. } => {}
 
-            // --- 0.1.2: B8 window management commands (handled locally in UI) ---
+            // --- window management commands (handled locally in UI) ---
             Command::Win { .. } | Command::WinList | Command::WinNew
             | Command::WinClose { .. } | Command::WinName { .. } => {}
 
-            // Buddy/ignore — local state management; protocol integration is not yet wired.
+            // Ignore lists live in the UI; the UI filters incoming messages.
             Command::Ignore { target } => {
                 let data = target.unwrap_or_default();
                 let _ = self.event_tx.send(DispatcherEvent::LocalEvent { name: "ignore".to_owned(), data }).await;
@@ -684,12 +692,14 @@ impl Dispatcher {
                 let msg = message.clone();
                 self.send_to_current_protocol(move |prot| match prot {
                     ProtocolType::Irc => ProtocolCommand::Irc(IrcCommand::Msg { target: target.clone(), body: msg.clone() }),
+                    #[cfg(feature = "matrix")]
                     ProtocolType::Matrix => ProtocolCommand::Matrix(MatrixCommand::Msg { room_id: target.clone(), body: msg.clone() }),
+                    #[cfg(feature = "adc")]
                     ProtocolType::Adc => ProtocolCommand::Adc(AdcCommand::Msg { target_sid: target.clone(), body: msg.clone() }),
+                    #[cfg(feature = "discord")]
                     ProtocolType::Discord => ProtocolCommand::Discord(DiscordCommand::Msg { channel_id: target.clone(), body: msg.clone() }),
-                    ProtocolType::Stout => ProtocolCommand::Stout(StoutCommand::Msg { channel_id: target.clone(), body: msg.clone() }),
-                    ProtocolType::Spacebar => ProtocolCommand::Spacebar(SpacebarCommand::Msg { channel_id: target.clone(), body: msg.clone() }),
-                    ProtocolType::Nerimity => ProtocolCommand::Nerimity(NerimityCommand::Msg { channel_id: target.clone(), body: msg }),
+                    #[cfg(feature = "stoat")]
+                    ProtocolType::Stoat => ProtocolCommand::Stoat(StoatCommand::Msg { channel_id: target.clone(), body: msg.clone() }),
                 }).await;
             }
             Command::Echo { message } => {
@@ -736,7 +746,23 @@ impl Dispatcher {
             }
 
             // Commands that are no-ops at the dispatcher level (handled elsewhere)
-            Command::Vault(_) | Command::SendFile { .. } | Command::AcceptFile { .. }
+            // File transfers: main validates /sendfile and /acceptfile and
+            // forwards these resolved forms.
+            Command::DccOffer { target, path, transfer_id } => {
+                self.send_to_protocol(ProtocolType::Irc, |_| ProtocolCommand::Irc(IrcCommand::DccSend {
+                    nick: target, filepath: path, transfer_id,
+                })).await;
+            }
+            Command::AcceptFile { transfer_id, save_path } => {
+                // Only the connection holding the offer acts on it.
+                for h in self.handles.iter().filter(|h| h.protocol == ProtocolType::Irc) {
+                    let _ = h.cmd_tx.send(ProtocolCommand::Irc(IrcCommand::DccAccept {
+                        offer_id: transfer_id.clone(), save_dir: save_path.clone(),
+                    })).await;
+                }
+            }
+
+            Command::Vault(_) | Command::SendFile { .. }
             | Command::ListTransfers | Command::Clear | Command::Help
             | Command::Version | Command::Info | Command::Dm { .. }
             | Command::Xfer { .. }
@@ -749,10 +775,12 @@ impl Dispatcher {
                 self.current_tab_source = Some(source);
             }
 
-            // ─── Phase D — Matrix protocol commands ───────────
+            // ─── Matrix protocol commands ───────────
+            #[cfg(feature = "matrix")]
             Command::MatrixLogin { .. } | Command::MatrixBackfill { .. } => {
                 // Still handled locally in the UI (main.rs).
             }
+            #[cfg(feature = "matrix")]
             Command::MatrixVerify { user_id, device_id } => {
                 self.matrix_request(
                     |resp_tx| MatrixCommand::Verify { user_id, device_id, respond_to: resp_tx },
@@ -771,17 +799,12 @@ impl Dispatcher {
                                 user_id, device_id, emoji_lines
                             )
                         }
-                        matrix::MatrixResponse::VerifyStarted { user_id, device_id, .. } => {
-                            format!("SAS verification requested for {} / {}. Waiting for acceptance...", user_id, device_id)
-                        }
-                        matrix::MatrixResponse::VerifyDone { user_id, device_id } => {
-                            format!("SAS verification complete for {} / {}", user_id, device_id)
-                        }
                         matrix::MatrixResponse::Error(e) => format!("ERROR: {}", e),
                         _ => "Unexpected response type".into(),
                     },
                 ).await;
             }
+            #[cfg(feature = "matrix")]
             Command::MatrixVerifyConfirm | Command::MatrixVerifyCancel => {
                 let matrix_cmd = match cmd {
                     Command::MatrixVerifyConfirm => MatrixCommand::VerifyConfirm,
@@ -792,6 +815,7 @@ impl Dispatcher {
                     ProtocolCommand::Matrix(matrix_cmd)
                 ).await;
             }
+            #[cfg(feature = "matrix")]
             Command::MatrixWhoami => {
                 self.matrix_request(
                     |resp_tx| MatrixCommand::Whoami { respond_to: resp_tx },
@@ -806,6 +830,7 @@ impl Dispatcher {
                     },
                 ).await;
             }
+            #[cfg(feature = "matrix")]
             Command::MatrixDevices => {
                 self.matrix_request(
                     |resp_tx| MatrixCommand::Devices { respond_to: resp_tx },
@@ -833,17 +858,20 @@ impl Dispatcher {
                     },
                 ).await;
             }
+            #[cfg(feature = "matrix")]
             Command::MatrixReact { event_id, emoji } => {
                 let room_id = self.current_channel();
                 self.send_to_protocol(ProtocolType::Matrix, move |_|
                     ProtocolCommand::Matrix(MatrixCommand::React { room_id, event_id, emoji })
                 ).await;
             }
+            #[cfg(feature = "matrix")]
             Command::MatrixLogout => {
                 self.send_to_protocol(ProtocolType::Matrix, |_|
                     ProtocolCommand::Matrix(MatrixCommand::Logout)
                 ).await;
             }
+            #[cfg(feature = "matrix")]
             Command::MatrixCreateRoom { name, alias } => {
                 self.send_to_protocol(ProtocolType::Matrix, move |_|
                     ProtocolCommand::Matrix(MatrixCommand::CreateRoom {
@@ -852,6 +880,7 @@ impl Dispatcher {
                     })
                 ).await;
             }
+            #[cfg(feature = "matrix")]
             Command::MatrixInvite { user_id } => {
                 let room_id = self.current_channel();
                 self.send_to_protocol(ProtocolType::Matrix, move |_|
@@ -861,12 +890,14 @@ impl Dispatcher {
                     })
                 ).await;
             }
+            #[cfg(feature = "matrix")]
             Command::MatrixMembers { room } => {
                 let room_id = room.unwrap_or_else(|| self.current_channel());
                 self.send_to_protocol(ProtocolType::Matrix, move |_|
                     ProtocolCommand::Matrix(MatrixCommand::Members { room_id })
                 ).await;
             }
+            #[cfg(feature = "matrix")]
             Command::MatrixReply { event_id, body } => {
                 let room_id = self.current_channel();
                 self.send_to_protocol(ProtocolType::Matrix, move |_|
@@ -881,95 +912,72 @@ impl Dispatcher {
             // ─── ADC/DC++ commands ────────────────────────────
             // All ADC arms route through send_to_protocol — single dispatch point.
             // No per-arm `if let Some(tx) = ...` boilerplate.
+            #[cfg(feature = "adc")]
             Command::AdcSearch { query } => {
                 self.send_to_protocol(ProtocolType::Adc, move |_|
                     ProtocolCommand::Adc(AdcCommand::Search { query })
                 ).await;
             }
+            #[cfg(feature = "adc")]
             Command::AdcUsers => {
                 self.send_to_protocol(ProtocolType::Adc, |_|
                     ProtocolCommand::Adc(AdcCommand::GetUsers)
                 ).await;
             }
+            #[cfg(feature = "adc")]
             Command::AdcBroadcast { body } => {
                 self.send_to_protocol(ProtocolType::Adc, move |_|
                     ProtocolCommand::Adc(AdcCommand::BroadcastMsg { body })
                 ).await;
             }
+            #[cfg(feature = "adc")]
             Command::AdcGetFile { target_sid, path } => {
                 self.send_to_protocol(ProtocolType::Adc, move |_|
                     ProtocolCommand::Adc(AdcCommand::GetFile { target_sid, path })
                 ).await;
             }
             // Protocol-specific guild/server commands — route to the correct protocol channel.
+            #[cfg(feature = "discord")]
             Command::DiscordJoin { invite } => {
                 self.send_to_protocol(ProtocolType::Discord,
                     |_| ProtocolCommand::Discord(DiscordCommand::JoinGuild { invite_code: invite })).await;
             }
+            #[cfg(feature = "discord")]
             Command::DiscordLeave { guild_id } => {
                 self.send_to_protocol(ProtocolType::Discord,
                     |_| ProtocolCommand::Discord(DiscordCommand::LeaveGuild { guild_id })).await;
             }
+            #[cfg(feature = "discord")]
             Command::DiscordMembers { guild_id } => {
                 self.send_to_protocol(ProtocolType::Discord,
                     |_| ProtocolCommand::Discord(DiscordCommand::Members { guild_id })).await;
             }
+            #[cfg(feature = "discord")]
             Command::DiscordServers => {
                 self.send_to_protocol(ProtocolType::Discord,
                     |_| ProtocolCommand::Discord(DiscordCommand::ListServers)).await;
             }
-            Command::StoutJoin { invite } => {
-                self.send_to_protocol(ProtocolType::Stout,
-                    |_| ProtocolCommand::Stout(StoutCommand::JoinGuild { invite_code: invite })).await;
+            #[cfg(feature = "stoat")]
+            Command::StoatJoin { invite } => {
+                self.send_to_protocol(ProtocolType::Stoat,
+                    |_| ProtocolCommand::Stoat(StoatCommand::JoinGuild { invite_code: invite })).await;
             }
-            Command::StoutLeave { guild_id } => {
-                self.send_to_protocol(ProtocolType::Stout,
-                    |_| ProtocolCommand::Stout(StoutCommand::LeaveGuild { guild_id })).await;
+            #[cfg(feature = "stoat")]
+            Command::StoatLeave { server_id } => {
+                self.send_to_protocol(ProtocolType::Stoat,
+                    |_| ProtocolCommand::Stoat(StoatCommand::LeaveGuild { server_id })).await;
             }
-            Command::StoutMembers { guild_id } => {
-                self.send_to_protocol(ProtocolType::Stout,
-                    |_| ProtocolCommand::Stout(StoutCommand::Members { guild_id })).await;
+            #[cfg(feature = "stoat")]
+            Command::StoatMembers { server_id } => {
+                self.send_to_protocol(ProtocolType::Stoat,
+                    |_| ProtocolCommand::Stoat(StoatCommand::Members { server_id })).await;
             }
-            Command::StoutServers => {
-                self.send_to_protocol(ProtocolType::Stout,
-                    |_| ProtocolCommand::Stout(StoutCommand::ListServers)).await;
+            #[cfg(feature = "stoat")]
+            Command::StoatServers => {
+                self.send_to_protocol(ProtocolType::Stoat,
+                    |_| ProtocolCommand::Stoat(StoatCommand::ListServers)).await;
             }
-            Command::SpacebarJoin { invite } => {
-                self.send_to_protocol(ProtocolType::Spacebar,
-                    |_| ProtocolCommand::Spacebar(SpacebarCommand::JoinGuild { invite_code: invite })).await;
-            }
-            Command::SpacebarLeave { guild_id } => {
-                self.send_to_protocol(ProtocolType::Spacebar,
-                    |_| ProtocolCommand::Spacebar(SpacebarCommand::LeaveGuild { guild_id })).await;
-            }
-            Command::SpacebarMembers { guild_id } => {
-                self.send_to_protocol(ProtocolType::Spacebar,
-                    |_| ProtocolCommand::Spacebar(SpacebarCommand::Members { guild_id })).await;
-            }
-            Command::SpacebarServers => {
-                self.send_to_protocol(ProtocolType::Spacebar,
-                    |_| ProtocolCommand::Spacebar(SpacebarCommand::ListServers)).await;
-            }
-            Command::NerimityJoin { invite } => {
-                self.send_to_protocol(ProtocolType::Nerimity,
-                    |_| ProtocolCommand::Nerimity(NerimityCommand::JoinGuild { invite_code: invite })).await;
-            }
-            Command::NerimityLeave { server_id } => {
-                self.send_to_protocol(ProtocolType::Nerimity,
-                    |_| ProtocolCommand::Nerimity(NerimityCommand::LeaveGuild { guild_id: server_id })).await;
-            }
-            Command::NerimityMembers { server_id } => {
-                self.send_to_protocol(ProtocolType::Nerimity,
-                    |_| ProtocolCommand::Nerimity(NerimityCommand::Members { guild_id: server_id })).await;
-            }
-            Command::NerimityServers => {
-                self.send_to_protocol(ProtocolType::Nerimity,
-                    |_| ProtocolCommand::Nerimity(NerimityCommand::ListServers)).await;
-            }
-            // NOTE: BitChat (P2P) command handlers removed in 0.10.2.
-            // See NOTICES.md for the rationale.
-            //
-            // Media commands (0.10.1): /url, /video, /image are handled
+            // Media commands: /url, /video, /image are handled
             // entirely in main.rs's handle_user_command (they call
             // tui::media::open_external locally and never touch the
             // network). They should never reach the dispatcher, but the
@@ -1020,6 +1028,7 @@ impl Dispatcher {
     /// The caller is responsible for handling every `MatrixResponse` variant
     /// inside `format_response`, including `MatrixResponse::Error(e)` and the
     /// catch-all `_ => "Unexpected response type"` arm.
+    #[cfg(feature = "matrix")]
     async fn matrix_request<F, G>(&self, build_cmd: F, event_name: &'static str, format_response: G)
     where
         F: FnOnce(tokio::sync::oneshot::Sender<matrix::MatrixResponse>) -> MatrixCommand,
@@ -1052,12 +1061,14 @@ impl Dispatcher {
     fn quit_for(p: ProtocolType) -> ProtocolCommand {
         match p {
             ProtocolType::Irc => ProtocolCommand::Irc(IrcCommand::Quit(None)),
+            #[cfg(feature = "adc")]
             ProtocolType::Adc => ProtocolCommand::Adc(AdcCommand::Quit),
+            #[cfg(feature = "matrix")]
             ProtocolType::Matrix => ProtocolCommand::Matrix(MatrixCommand::Quit),
+            #[cfg(feature = "discord")]
             ProtocolType::Discord => ProtocolCommand::Discord(DiscordCommand::Quit),
-            ProtocolType::Stout => ProtocolCommand::Stout(StoutCommand::Quit),
-            ProtocolType::Spacebar => ProtocolCommand::Spacebar(SpacebarCommand::Quit),
-            ProtocolType::Nerimity => ProtocolCommand::Nerimity(NerimityCommand::Quit),
+            #[cfg(feature = "stoat")]
+            ProtocolType::Stoat => ProtocolCommand::Stoat(StoatCommand::Quit),
         }
     }
 

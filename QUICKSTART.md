@@ -6,13 +6,14 @@ Get connected in under five minutes.
 
 ## Prerequisites
 
-- **Rust** 1.75 or newer — install via [rustup](https://rustup.rs/):
+- **Rust**, a current stable toolchain (edition 2021) — from your distribution or [rustup](https://rustup.rs/):
   ```sh
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
   source $HOME/.cargo/env
   ```
-- **A C compiler** (gcc, clang, or cc) — required by some transitive build dependencies
-- **TLS libraries:** nirc-rs uses `tokio-rustls` with the `webpki-roots` CA bundle. **No system OpenSSL is required.** Everything is statically linked.
+- **A C compiler** (gcc or clang) — the TLS crypto backend (aws-lc) is C
+- **SQLite** — Matrix support stores its encryption keys in SQLite
+- **TLS:** nirc-rs uses rustls with the `webpki-roots` CA bundle. **No system OpenSSL is required.**
 
 ---
 
@@ -29,20 +30,39 @@ cargo build --release
 The compiled binary is at `target/release/nirc-rs`. Copy it somewhere on your PATH:
 
 ```sh
-cp target/release/nirc-rs ~/.local/bin/
+install -Dm755 target/release/nirc-rs ~/.local/bin/nirc-rs
 ```
 
-### Install via cargo
+### Minimal builds (protocol feature flags)
+
+Each protocol can be individually enabled or disabled at compile time.
+This lets you build a minimal binary with only the protocols you need,
+reducing binary size, compile time, and attack surface.
 
 ```sh
-cargo install nirc-rs
+# IRC only (smallest, fastest compile)
+cargo build --release --no-default-features --features irc
+
+# IRC + Matrix only
+cargo build --release --no-default-features --features irc,matrix
+
+# IRC + Discord only
+cargo build --release --no-default-features --features irc,discord
+
+# All protocols (default)
+cargo build --release
 ```
+
+Available features: `irc` (always available), `adc`, `matrix`, `discord`,
+`stoat`. Disabling a protocol removes its module,
+enum variant, command paths, and dependencies (e.g. `matrix-sdk` is only
+pulled in when the `matrix` feature is enabled).
 
 ---
 
 ## First Run
 
-Launch nirc-rs with no arguments. It creates `~/.nirc/config.toml` with sensible defaults and opens the TUI:
+Launch nirc-rs (it takes no arguments). Without a configuration file it starts with defaults; `/save` writes `~/.config/nirc/config.toml`:
 
 ```sh
 nirc-rs
@@ -72,7 +92,7 @@ A new tab appears for `#rust`. Start typing to send messages.
 
 ### SASL authentication
 
-Many IRC networks (including Libera) require or strongly prefer SASL for registered users. Configure it in `~/.nirc/config.toml`:
+Many IRC networks (including Libera) require or strongly prefer SASL for registered users. Configure it in `~/.config/nirc/config.toml`:
 
 ```toml
 [global]
@@ -141,7 +161,15 @@ Then connect with:
 /connect adc adc-hub
 ```
 
-ADC hubs use a different addressing scheme than IRC. Once connected, you can search for files and browse user listings.
+A hub password goes in the server entry's `password`. Once connected:
+
+```
+/adc users                 # who is on the hub (nick, SID, share size)
+/adc search ubuntu iso     # search; results list the SID and path
+/adc get ABCD /share/ubuntu.iso   # download from that user
+```
+
+Downloads go to the `[transfers] download_dir` folder.
 
 ---
 
@@ -170,7 +198,7 @@ The tab title and status bar update immediately to reflect your new nick.
 ### Switching between windows
 
 - `Home` / `End` — cycle through previous / next window
-- `Ctrl-N` — jump to the next window with unread messages
+- `Ctrl-N` — next window, in the order windows were opened
 - `Ctrl-B` — jump back to the previously active window
 - `Ctrl-P` — go to previous buffer
 - `Ctrl-A` — go to next active buffer
@@ -195,15 +223,16 @@ The tab title and status bar update immediately to reflect your new nick.
 | `Left` / `Right` | Move cursor |
 | `Home` / `End` | Prev / next window |
 | `Insert` | Scroll to bottom (unlock auto-scroll) |
-| `Ctrl-N` | Jump to next unread |
+| `Ctrl-N` | Next window (creation order) |
 | `Ctrl-B` | Jump back to previous window |
 | `Ctrl-P` | Previous buffer |
 | `Ctrl-A` | Next active buffer |
-| `Ctrl-Z` | Cycle highlight words |
+| `Ctrl-Z` | Cycle through highlights |
+| `Ctrl-V` | Toggle join/part/quit notices |
 | `Ctrl-W` | Delete word before cursor |
 | `Ctrl-K` | Delete to end of line |
 | `Ctrl-U` | Clear entire input line |
-| `Ctrl-L` | Force redraw |
+| `Ctrl-L` | Clear the window (F1 → View → Redraw Screen redraws) |
 | `Ctrl-C` | Quit |
 | `Tab` | Complete nick/command, or next window if empty |
 | `F1` | Toggle dropdown menu |
@@ -229,11 +258,16 @@ Or with the protocol-specific command:
 
 ### Receiving a file
 
-When someone sends you a file, you'll see a notification. Accept it:
+When someone offers you a file, the offer appears with an id. Accept it:
 
 ```
-/acceptfile <transfer-id> ~/downloads/
+/acceptfile <transfer-id>              # into [transfers] download_dir
+/acceptfile <transfer-id> ~/inbox/     # or a folder of your choice
 ```
+
+Offers from nicks in `[transfers] auto_accept_from` are accepted without
+asking. Behind NAT, set `dcc_ip` in the IRC server's `[servers.extra]` to
+your public address so peers can reach your offers.
 
 ### Monitoring transfers
 
@@ -241,12 +275,11 @@ When someone sends you a file, you'll see a notification. Accept it:
 /transfers
 ```
 
-The footer bar also shows a **transfer ticker** with real-time speed and ETA for active transfers.
+The top status bar shows how many transfers are running and their progress.
 
-Transfers support:
-- **Resume** — interrupted downloads resume from the last byte
-- **SHA-256 verification** — hash verified in-flight during transfer
-- **Cancellation** — cancel anytime without corruption
+- Files arrive as `name.part` and are renamed only when complete.
+- An existing file is never overwritten; the new one becomes `name (1).ext`.
+- Each completed transfer reports the SHA-256 of what was received.
 
 ---
 
@@ -262,13 +295,13 @@ Store credentials securely in an AES-256-GCM encrypted vault:
 /vault lock
 ```
 
-The vault file is at `~/.nirc/vault.json`. Keys are wiped from RAM on lock.
+The vault file is at `~/.nirc/vault.json` (AES-256-GCM, Argon2id key). Keys are wiped from RAM on lock.
 
 ---
 
 ## Logging
 
-Per-channel logs are written to `~/.nirc/logs/<server>/<window>.log` in naim-compatible format:
+Per-channel logs are written under `~/.local/share/nirc/logs/`, one folder per server, in naim-compatible format:
 
 ```
 [12:34:56] <alice> hello world
@@ -276,7 +309,83 @@ Per-channel logs are written to `~/.nirc/logs/<server>/<window>.log` in naim-com
 [12:35:00] -services- you are now identified
 ```
 
-Files rotate at 10 MiB, keeping 3 rotated copies.
+Files rotate at 10 MiB to `.log.1`, `.log.2`, …
+
+---
+
+## VPS Security Watcher
+
+nirc-rs can tail system log files and surface security events as
+high-visibility alerts in a dedicated **"VPS" tab**. This gives you
+passive awareness of SSH brute-force bans, port scans, and firewall
+drops without leaving your IRC client.
+
+### Enable it
+
+Add to `~/.config/nirc/config.toml`:
+
+```toml
+[security]
+enabled = true
+fail2ban_log = "/var/log/fail2ban.log"
+auth_log = "/var/log/auth.log"
+syslog_log = "/var/log/syslog"
+caddy_log = "/var/log/caddy/access.log"
+forgejo_log = "/var/lib/forgejo/log/forgejo.log"
+nginx_log = "/var/log/nginx/error.log"
+apache_log = "/var/log/apache2/error.log"
+varnish_log = "/var/log/varnish/varnishlog.log"
+mariadb_log = "/var/log/mysql/error.log"
+postgres_log = "/var/log/postgresql/postgresql-15-main.log"
+nodejs_log = "/var/log/myapp/app.log"
+laravel_log = "/var/www/myapp/storage/logs/laravel.log"
+bagisto_log = "/var/www/bagisto/storage/logs/laravel.log"
+min_level = "warning"        # "info", "warning", or "critical"
+poll_interval_secs = 5
+```
+
+Only configure the logs you actually have — empty/missing paths are
+silently skipped.
+
+### Permissions
+
+On most Linux systems, log files require group `adm`:
+
+```sh
+sudo usermod -aG adm $USER
+# log out and back in for the group change to take effect
+```
+
+### What you'll see
+
+A "VPS" tab appears in your winlist. Events stream in as red-bar alerts:
+
+```
+[02:15:33] ⚠ [sshd] Failed login user=admin (1 recent) from 203.0.113.50
+[02:15:34] ⚠ [sshd] Failed login user=admin (2 recent) from 203.0.113.50
+[02:15:36] ⚠ [fail2ban] fail2ban Ban 203.0.113.50 jail=sshd (3 failed attempts before ban)
+```
+
+Alerts also appear in your active tab (full-width red bar) so you see
+them even if you're not looking at the VPS tab.
+
+### Sources detected
+
+| Source | Events |
+|--------|--------|
+| fail2ban.log | `Ban <ip>` / `Unban <ip>` per jail |
+| auth.log | sshd `Failed password`, `Accepted publickey`, `Invalid user` |
+| syslog | portsentry `attackalert`, kernel `nftables: drop:`, `iptables DROP` |
+| Caddy log | HTTP 5xx, 429 rate limits, TLS handshake errors, handler panics |
+| Forgejo log | `[E]`/`[F]` errors, panics, database errors, webhook failures, failed logins |
+| nginx error log | `[emerg]`/`[crit]`/`[alert]`, SSL handshake failures, upstream timeouts |
+| Apache error log | `[emerg]`/`[crit]`/`[alert]`, SSL errors, mod_security denials |
+| Varnish log | Backend `sick` transitions, 5xx responses, fetch errors |
+| MariaDB error log | Page corruption, OOM, crashed tables, aborted connections |
+| PostgreSQL log | `PANIC`, `FATAL` (too many clients, auth failures), disk full |
+| Node.js log | OOM crashes, uncaught exceptions, EADDRINUSE, ECONNREFUSED |
+| Laravel log | `.EMERGENCY`/`.ERROR`, queue job failures |
+| Bagisto log | Payment gateway errors, order failures, cart errors, cache flushes |
 
 ---
 
@@ -288,6 +397,7 @@ Inside nirc-rs, type:
 /help
 ```
 
-This lists all available slash-commands. Press `F1` to open the dropdown menu for a visual command browser.
+This lists all available slash-commands. Press `F1` to open the menu bar.
+The full reference is in [README.md](README.md) and `man nirc`.
 
 For bug reports or contributions: https://git.dcos.net/dcosnet/nirc-rs

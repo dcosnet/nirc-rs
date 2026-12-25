@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build-static.sh — Build statically-linked nirc binaries via cargo-zigbuild
+# build-static.sh — Build statically-linked nirc-rs binaries via cargo-zigbuild
 #
 # Prerequisites:
 #   1. rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
@@ -14,18 +14,18 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION="0.5.0"
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 OUTDIR="target/static-release"
 mkdir -p "$OUTDIR"
 
 build_target() {
     local target="$1"
     local suffix="$2"
-    echo "=== Building nirc ${VERSION} for ${target} ==="
+    echo "=== Building nirc-rs ${VERSION} for ${target} ==="
     cargo zigbuild --release --target "${target}"
-    local bin="target/${target}/release/nirc"
+    local bin="target/${target}/release/nirc-rs"
     if [ -f "$bin" ]; then
-        local out="${OUTDIR}/nirc-${VERSION}-${suffix}"
+        local out="${OUTDIR}/nirc-rs-${VERSION}-${suffix}"
         cp "$bin" "$out"
         chmod +x "$out"
         local size
@@ -50,4 +50,4 @@ fi
 
 echo ""
 echo "=== Static builds complete in ${OUTDIR}/ ==="
-ls -lh "$OUTDIR"/nirc-${VERSION}-*
+ls -lh "$OUTDIR"/nirc-rs-"${VERSION}"-*

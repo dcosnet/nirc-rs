@@ -8,7 +8,6 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use serde::{Deserialize, Serialize};
 
 /// User variable/alias/keybind store. Thread-safe via internal mutex.
 #[derive(Default)]
@@ -120,6 +119,7 @@ impl VarStore {
             .is_some()
     }
 
+    #[cfg(test)]
     /// Look up the command bound to a key.
     pub fn get_binding(&self, key: &str) -> Option<String> {
         self.lock_or_recover()
@@ -155,8 +155,13 @@ impl VarStore {
     /// provided args. Then expand `$vars` in the result.
     ///
     /// Returns the (possibly rewritten) input. If no alias matched, returns the
-    /// input with `$vars` expanded.
+    /// input with `$vars` expanded. `/alias` and `/bind` lines are returned
+    /// unchanged: their templates keep `$var` until they run.
     pub fn eval_full(&self, input: &str) -> String {
+        let name = input.strip_prefix('/').and_then(|r| r.split_whitespace().next());
+        if matches!(name, Some("alias" | "bind")) {
+            return input.to_owned();
+        }
         // Try alias expansion
         let after_alias = if let Some(rest) = input.strip_prefix('/') {
             let mut parts = rest.split_whitespace();
@@ -180,28 +185,6 @@ impl VarStore {
 
     // ── Persistence ─────────────────────────────────────────────
 
-    /// Serialize all state to a TOML-serializable form for `Save`.
-    pub fn to_serializable(&self) -> SerializableVarStore {
-        let g = self.lock_or_recover();
-        SerializableVarStore {
-            vars: g.vars.clone(),
-            aliases: g.aliases.clone(),
-            bindings: g.bindings.clone(),
-        }
-    }
-
-    /// Restore state from a serialized form.
-    pub fn from_serializable(s: SerializableVarStore) -> Self {
-        let store = VarStore::new();
-        {
-            let mut g = store.lock_or_recover();
-            g.vars = s.vars;
-            g.aliases = s.aliases;
-            g.bindings = s.bindings;
-        }
-        store
-    }
-
     /// Lock the inner mutex, recovering from poisoning instead of panicking.
     ///
     /// `VarStore::eval_full` runs on every line the user types into a channel
@@ -219,14 +202,6 @@ impl VarStore {
             }
         }
     }
-}
-
-/// Serializable form of `VarStore` for config save/load.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct SerializableVarStore {
-    pub vars: HashMap<String, String>,
-    pub aliases: HashMap<String, String>,
-    pub bindings: HashMap<String, String>,
 }
 
 /// Expand `$1`, `$2`, ..., `$*` in a template using the provided args.
@@ -486,6 +461,15 @@ mod tests {
     }
 
     #[test]
+    fn eval_full_expands_commands_but_not_definitions() {
+        let s = VarStore::new();
+        s.set_var("greeting", "hi");
+        assert_eq!(s.eval_full("/echo $greeting there"), "/echo hi there");
+        assert_eq!(s.eval_full("/alias hey /msg $1 $greeting"), "/alias hey /msg $1 $greeting");
+        assert_eq!(s.eval_full("/bind F5 /say $greeting"), "/bind F5 /say $greeting");
+    }
+
+    #[test]
     fn list_vars_sorted() {
         let s = VarStore::new();
         s.set_var("z", "1");
@@ -495,16 +479,4 @@ mod tests {
         assert_eq!(list[1].0, "z");
     }
 
-    #[test]
-    fn serializable_round_trip() {
-        let s = VarStore::new();
-        s.set_var("x", "1");
-        s.set_alias("hi", "/msg #test hi");
-        s.set_binding("^R", "/clear");
-        let ser = s.to_serializable();
-        let s2 = VarStore::from_serializable(ser);
-        assert_eq!(s2.get_var("x").unwrap(), "1");
-        assert_eq!(s2.get_alias("hi").unwrap(), "/msg #test hi");
-        assert_eq!(s2.get_binding("^R").unwrap(), "/clear");
-    }
 }

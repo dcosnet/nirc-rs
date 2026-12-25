@@ -4,6 +4,61 @@ This file summarizes the patch batches applied to nirc-rs, newest first.
 
 ---
 
+## 0.11.0 — Stoat, IRC DCC, Working ADC
+
+**Date:** 2026-12-25
+
+### Protocols
+
+- **Stoat** client written from the API: bot or session token login,
+  WebSocket events with ping keepalive and reconnect, servers, channels
+  and DMs as windows, messages, edits, `/me`, invites, members, rate-limit
+  retry. `api_base` selects another instance.
+- **Spacebar and Nerimity removed**; their modules carried no network code.
+- **IRC file transfers use standard DCC SEND** (`/sendfile`, `/xfer irc`,
+  `/acceptfile`). `dcc_ip` sets the address put in offers. The yamux/Noise
+  transfer engine and its NAIM handshake are gone.
+- **ADC works against real hubs.** Messages are matched on type letter plus
+  command (`BINF`, `IGPA`, `DCTM`…); before this nothing matched. The client
+  ID is Tiger(PID) with the PID kept in `~/.nirc/adc.pid`, hub passwords
+  answer `IGPA` with Tiger(password ‖ data), searches carry a token and
+  results are matched back to the query, private chat works, and
+  `/adc get` downloads from active peers (`DRCM` → `DCTM` → `CGET`) into
+  the download folder through a `.part` file, capped at 2 GiB.
+- **Matrix:** device "last seen" read milliseconds as seconds; fixed.
+- **Discord** and Stoat REST errors are reported with the server's message.
+
+### Client
+
+- `[transfers] download_dir` and `auto_accept_from` are read and used.
+  `buffer_size` and `max_concurrent` did nothing and are removed (old
+  configs still load).
+- `[appearance] show_timestamps` is honoured.
+- Desktop notifications are shown through `notify-send` when
+  `desktop_enabled` is set; before this they were only queued.
+- `protocol = "irc"` (lowercase, as documented) is accepted in the config;
+  the capitalized form older versions saved still loads.
+- `Ctrl-U` clears the line; other unbound Ctrl keys type nothing; Ctrl+Alt
+  (AltGr) types its character.
+- `Ctrl-N` is documented as what it does: next window in creation order.
+- F1 → Connect lists Stoat.
+- `/help` lists set/alias/bind listing, transfers, vault, `//text` and the
+  Stoat commands.
+
+### Docs and packaging
+
+- README, QUICKSTART, BLOG.md and the man page written from the source.
+- Packaging installs `target/release/nirc-rs` to `/usr/bin`; the `.deb`
+  builder stages from `packaging/debian` and reads the version from
+  Cargo.toml; dependency lists drop OpenSSL (TLS is rustls) and add SQLite.
+- Shell completions removed: they completed options the program does not
+  take. `flake.nix`, STATUS.md, TODO.md, BLOG_POST.md, CHANGES_0.9.1.md and
+  the lowercase `quickstart.md` duplicate are retired.
+- `thiserror` dropped, `tempfile` is a dev-dependency, `reqwest` builds
+  only with Discord or Stoat.
+
+---
+
 ## 0.10.2 — BitChat Module Withdrawn
 
 **Date:** 2026-07-29

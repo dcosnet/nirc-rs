@@ -4,11 +4,11 @@
 //! overlaid (not a separate layout block). Uses box-drawing characters and
 //! right-justified entry names, matching the original naim C client.
 //!
-//! ## D2: Protocol badges (0.2.0)
+//! ## Protocol badges
 //!
 //! Each entry is prefixed with a 1-character protocol badge followed by a
 //! space, colored by protocol (IRC=Cyan I, Matrix=Magenta M, ADC=Blue A,
-//! Discord=White D, Stout=Yellow S, Spacebar=Red S, Nerimity=Magenta N).
+//! Discord=White D, Stoat=Yellow S).
 //! This makes it visually obvious which protocol a tab belongs to when
 //! multiple protocols are connected simultaneously.
 //!
@@ -19,8 +19,18 @@
 //! └  D discord    ← Discord channel, last entry (white badge)
 //! ```
 //!
-//! Badges are suppressed when `content_width < 8` or when `with_badges(false)`
-//! is set, defaulting to the badgeless rendering.
+//! Badges are left out when the content area is narrower than 8 columns.
+//!
+//! ## Performance
+//!
+//! `WinlistWidget` takes `&[WinlistEntry]`, not `&[Tab]`. Callers
+//! build the slice by *borrowing* tabs from `App` and projecting only the
+//! fields the widget needs (`id`, `title`, `protocol`, `unread`,
+//! `highlights`). This avoids deep-cloning every `Tab` (which contains
+//! the entire `Vec<ChatMessage>` history — easily thousands of `String`s per
+//! tab) on every frame. On a 10-day session with 7 channels this drops the
+//! per-frame allocation cost of the winlist from "megabytes of String clones
+//! 12.5×/sec" to zero.
 
 use crate::core::app::Tab;
 use crate::core::protocol::ProtocolType;
@@ -28,10 +38,47 @@ use crate::tui::foundation::{NaimColor, NaimPalette, NaimStyle};
 use ratatui::prelude::*;
 use ratatui::widgets::Widget;
 
+/// Lightweight, `Copy` projection of the `Tab` fields the winlist actually
+/// renders. Built by the caller (typically `main.rs`'s draw closure) by
+/// borrowing each `Tab` and copying only these fields out — no `String`
+/// clones from the message history.
+///
+/// `Copy` makes it trivial to collect into a `Vec` and pass by slice without
+/// lifetime gymnastics. The `id` is included so the caller can find the
+/// active entry in the filtered list (which may differ from the unfiltered
+/// `App::active_tab_index()`).
+#[derive(Debug, Clone, Copy)]
+pub struct WinlistEntry<'a> {
+    pub id: &'a str,
+    pub title: &'a str,
+    pub protocol: ProtocolType,
+    pub unread: usize,
+    /// Number of unseen highlight messages (our nick was mentioned).
+    /// Tabs with highlights > 0 render with Red bg in the winlist (vs
+    /// Yellow bg for regular unread), so the user can see at a glance
+    /// which channels mentioned them.
+    pub highlights: usize,
+}
+
+impl<'a> WinlistEntry<'a> {
+    /// Project a borrowed `Tab` into a `WinlistEntry` without cloning any
+    /// of the tab's message history. The returned entry borrows the tab's
+    /// `id` and `title` strings for the lifetime of the borrow.
+    pub fn from_tab(tab: &'a Tab) -> Self {
+        Self {
+            id: &tab.id,
+            title: &tab.title,
+            protocol: tab.protocol,
+            unread: tab.unread_count(),
+            highlights: tab.highlight_count(),
+        }
+    }
+}
+
 /// Widget that renders the naim-style right-side window list.
 pub struct WinlistWidget<'a> {
-    /// All open tabs/windows.
-    tabs: &'a [Tab],
+    /// All open tabs/windows (as borrowed projections).
+    tabs: &'a [WinlistEntry<'a>],
     /// Index of the currently active tab.
     active_idx: usize,
     /// Color palette.
@@ -42,15 +89,11 @@ pub struct WinlistWidget<'a> {
     winlistheight: u8,
     /// Connection name shown in the header (e.g. "IRC").
     connection_name: &'a str,
-    /// When true, render a 1-character protocol badge (I/M/A/P) before each tab
-    /// title. Takes 2 columns (badge + space). Automatically suppressed when the
-    /// content area is too narrow (<8 cols). Default true in 0.2.0.
-    show_badges: bool,
 }
 
 impl<'a> WinlistWidget<'a> {
     pub fn new(
-        tabs: &'a [Tab],
+        tabs: &'a [WinlistEntry<'a>],
         active_idx: usize,
         palette: &'a NaimPalette,
         winlistchars: u16,
@@ -65,18 +108,9 @@ impl<'a> WinlistWidget<'a> {
             winlistchars: winlistchars.max(6),
             winlistheight: winlistheight.clamp(10, 100),
             connection_name,
-            // protocol badges on by default. Disable via `with_badges(false)`
-            // for very narrow windows or user preference.
-            show_badges: true,
         }
     }
 
-    /// Builder-style setter for `show_badges`. Pass `false` to suppress the
-    /// protocol badge column (useful for narrow winlists or user preference).
-    pub fn with_badges(mut self, show: bool) -> Self {
-        self.show_badges = show;
-        self
-    }
 }
 
 impl Widget for WinlistWidget<'_> {
@@ -90,7 +124,7 @@ impl Widget for WinlistWidget<'_> {
         let content_width = total_width.saturating_sub(1);
 
         // Header (1 line) + entries. Max entries = content capacity.
-        let max_entry_lines = (self.tabs.len() as u16 + 1).min(u16::MAX);
+        let max_entry_lines = self.tabs.len() as u16 + 1;
         // Height = winlistheight% of chat area, but at least 2 (header + 1 entry).
         let available_height = ((area.height as u32 * self.winlistheight as u32) / 100) as u16;
         let widget_height = max_entry_lines.min(available_height.max(2)).min(area.height);
@@ -145,7 +179,7 @@ impl Widget for WinlistWidget<'_> {
             (s, s + avail_lines)
         };
 
-        let visible: Vec<&Tab> = self.tabs[start..end].iter().collect();
+        let visible: Vec<&WinlistEntry<'_>> = self.tabs[start..end].iter().collect();
 
         for (i, tab) in visible.iter().enumerate() {
             let global_idx = start + i;
@@ -155,17 +189,23 @@ impl Widget for WinlistWidget<'_> {
             }
 
             let is_active = global_idx == self.active_idx;
-            let has_unread = tab.unread_count() > 0;
+            let has_unread = tab.unread > 0;
+            let has_highlights = tab.highlights > 0;
             let is_last = (start + i + 1) >= total_entries;
 
             // ── Box-drawing prefix ──────────────────────────────────
             // Active (current) window: │
             // Waiting/unread:          ├>
-            // Last entry:              └  (or └> if waiting)
+            // Highlight (nick said):   ├!  (distinct marker)
+            // Last entry:              └  (or └> if waiting, └! if highlighted)
             // Middle entry:            ├
             // Server (is_server):      ├  (no special char in naim)
             let prefix = if is_active {
                 "│".to_owned()
+            } else if has_highlights && is_last {
+                "└!".to_owned()
+            } else if has_highlights {
+                "├!".to_owned()
             } else if has_unread && is_last {
                 "└>".to_owned()
             } else if has_unread {
@@ -177,10 +217,19 @@ impl Widget for WinlistWidget<'_> {
             };
 
             // ── Style ──────────────────────────────────────────────
-            // 0.9.0 fix: always use explicit fg (not Clear/Reset) so text is
+            // Always use explicit fg (not Clear/Reset) so text is
             // visible against the colored winlist backgrounds.
+            //
+            // Highlight (nick mentioned) tabs get Red fg + the winlist bg —
+            // the highest-contrast color available, so they jump out vs the
+            // Yellow (buddy_waiting_fg) used for regular unread tabs. Active
+            // tab keeps its Cyan bg. This three-tier color system
+            // (Red=highlight, Yellow=unread, White=normal) matches what most
+            // IRC clients (weechat, irssi) use for buffer activity.
             let (fg, bg) = if is_active {
                 (NaimColor::White, self.palette.winlist_hl_bg)
+            } else if has_highlights {
+                (NaimColor::Red, self.palette.winlist_bg)
             } else if has_unread {
                 (self.palette.buddy_waiting_fg, self.palette.winlist_bg)
             } else {
@@ -193,7 +242,8 @@ impl Widget for WinlistWidget<'_> {
             // D2: protocol badge — 1 char + 1 space = 2 cols. Only when enabled
             // AND there's room (content_width >= 8, matching the early-return
             // threshold so we never render a badge into a <8-col winlist).
-            let show_badge = self.show_badges && content_width >= 8;
+            // A 1-letter protocol badge plus a space, when there is room.
+            let show_badge = content_width >= 8;
             let badge_width = if show_badge { 2usize } else { 0usize };
             let title_avail = (content_width as usize)
                 .saturating_sub(prefix_char_count)
@@ -210,26 +260,9 @@ impl Widget for WinlistWidget<'_> {
             // Render the box-drawing prefix (always, in entry_style).
             buf.set_string(x, cy, &prefix, entry_style);
 
-            // D2: render the protocol badge between prefix and title.
+            // Render the protocol badge between prefix and title.
             if show_badge {
-                let badge_char = match tab.protocol {
-                    ProtocolType::Irc => "I",
-                    ProtocolType::Matrix => "M",
-                    ProtocolType::Adc => "A",
-                    ProtocolType::Discord => "D",
-                    ProtocolType::Stout => "S",
-                    ProtocolType::Spacebar => "S",
-                    ProtocolType::Nerimity => "N",
-                };
-                let badge_color = match tab.protocol {
-                    ProtocolType::Irc => NaimColor::Cyan,
-                    ProtocolType::Matrix => NaimColor::Magenta,
-                    ProtocolType::Adc => NaimColor::Blue,
-                    ProtocolType::Discord => NaimColor::White,
-                    ProtocolType::Stout => NaimColor::Yellow,
-                    ProtocolType::Spacebar => NaimColor::Red,
-                    ProtocolType::Nerimity => NaimColor::BrightMagenta,
-                };
+                let (badge_char, badge_color) = (tab.protocol.badge(), tab.protocol.naim_color());
                 let badge_style = NaimStyle::pair(badge_color, bg);
                 let badge_x = x + prefix_char_count as u16;
                 buf.set_string(badge_x, cy, badge_char, badge_style);

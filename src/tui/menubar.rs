@@ -74,13 +74,6 @@ impl MenuBarState {
         self.open_dropdown = None;
     }
 
-    /// Open a specific dropdown by index.
-    pub fn open(&mut self, idx: usize) {
-        self.active = true;
-        self.open_dropdown = Some(idx);
-        self.highlight_idx = 0;
-    }
-
     /// Move highlight right to the next menu heading.
     pub fn move_right(&mut self) {
         if let Some(cur) = self.open_dropdown {
@@ -333,17 +326,18 @@ fn default_menus() -> Vec<MenuBarEntry> {
             MI { label: String::new(), action: String::new(), separator: true },
             MI { label: "Jump to Window…\t__prompt:/jump ".into(), action: "__prompt:/jump ".into(), separator: false },
             MI { label: "Jump Back\t/jumpback".into(), action: "/jumpback".into(), separator: false },
-            MI { label: "Next Unread\tCtrl-N".into(), action: "__internal:ctrl_n".into(), separator: false },
+            MI { label: "Next Window\tCtrl-N".into(), action: "__internal:ctrl_n".into(), separator: false },
             MI { label: String::new(), action: String::new(), separator: true },
-            MI { label: "Redraw Screen\tCtrl-L".into(), action: "__internal:ctrl_l".into(), separator: false },
+            MI { label: "Redraw Screen".into(), action: "__internal:redraw".into(), separator: false },
+            MI { label: "Debug Console\tEsc closes".into(), action: "__internal:console".into(), separator: false },
         ]),
         // ── Connect ─────────────────────────────────────────────────
-        // NOTE: BitChat menu entry removed in 0.10.2. See NOTICES.md.
         MenuBarEntry::new("Connect", vec![
             MI { label: "IRC…\t__prompt:/connect irc ".into(), action: "__prompt:/connect irc ".into(), separator: false },
             MI { label: "Matrix…\t__prompt:/connect matrix ".into(), action: "__prompt:/connect matrix ".into(), separator: false },
             MI { label: "ADC/DC++…\t__prompt:/connect adc ".into(), action: "__prompt:/connect adc ".into(), separator: false },
             MI { label: "Discord…\t__prompt:/connect discord ".into(), action: "__prompt:/connect discord ".into(), separator: false },
+            MI { label: "Stoat…\t__prompt:/connect stoat ".into(), action: "__prompt:/connect stoat ".into(), separator: false },
             MI { label: String::new(), action: String::new(), separator: true },
             MI { label: "Server List\t__server_list".into(), action: "__server_list".into(), separator: false },
             MI { label: "Disconnect All\t/disconnect".into(), action: "/disconnect".into(), separator: false },

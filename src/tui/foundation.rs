@@ -61,6 +61,13 @@ impl Tui {
         Ok(())
     }
 
+    /// Wipe the terminal so the next draw repaints every cell (Ctrl-L
+    /// equivalent, after another program scribbled on the screen).
+    pub fn clear(&mut self) -> TuiResult<()> {
+        self.terminal.clear()?;
+        Ok(())
+    }
+
     pub fn draw<F>(&mut self, f: F) -> TuiResult<()>
     where
         F: FnOnce(&mut Frame),
@@ -81,7 +88,7 @@ impl Drop for Tui {
 #[derive(Debug, Clone)]
 pub enum TuiEvent {
     Key(KeyEvent),
-    Resize(u16, u16),
+    Resize,
     Paste(String),
     Tick,
 }
@@ -90,7 +97,7 @@ pub fn poll_event(timeout_ms: u64) -> TuiResult<Option<TuiEvent>> {
     if event::poll(std::time::Duration::from_millis(timeout_ms))? {
         match event::read()? {
             Event::Key(k) => Ok(Some(TuiEvent::Key(k))),
-            Event::Resize(w, h) => Ok(Some(TuiEvent::Resize(w, h))),
+            Event::Resize(..) => Ok(Some(TuiEvent::Resize)),
             Event::Paste(s) => Ok(Some(TuiEvent::Paste(s))),
             _ => Ok(None),
         }
@@ -169,6 +176,9 @@ impl NaimColor {
 /// Each field maps to one of naim's `c##` color configuration indices:
 /// - c00–c08: foreground color categories
 /// - c09–c14: background color categories
+///
+/// Every slot is kept so theme files map one to one onto naim's table.
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct NaimPalette {
     // Foreground color categories (matching naim's c## indices)
@@ -203,12 +213,12 @@ impl Default for NaimPalette {
             buddy_away_fg: NaimColor::Green,
             buddy_offline_fg: NaimColor::Red,
             buddy_waiting_fg: NaimColor::Yellow,
-            // 0.7.0 fix: input_bg must be a visible color (not Clear) so that
+            // input_bg must be a visible color (not Clear) so that
             // the reverse-video cursor (fg=bg, bg=fg) is distinguishable from
             // normal text (fg=Clear, bg=input_bg). With Clear, both styles
             // collapse to (Reset, Reset) and the cursor is invisible.
             input_bg: NaimColor::Blue,
-            // 0.9.0 fix: winlist_bg must contrast with entry foreground colors.
+            // winlist_bg must contrast with entry foreground colors.
             // Original naim used a dark bg (Blue) with bright text.
             winlist_bg: NaimColor::Blue,
             winlist_hl_bg: NaimColor::Cyan,
@@ -267,11 +277,6 @@ impl NaimStyle {
         Style::default().fg(fg.to_ratatui())
     }
 
-    /// Background only.
-    pub fn bg(bg: NaimColor) -> Style {
-        Style::default().bg(bg.to_ratatui())
-    }
-
     /// Foreground + background pair.
     pub fn pair(fg: NaimColor, bg: NaimColor) -> Style {
         Style::default().fg(fg.to_ratatui()).bg(bg.to_ratatui())
@@ -300,8 +305,9 @@ impl NaimStyle {
 
 // ─── Theme (alternate `Theme` API) ─────────────────────────────────────
 
-/// Theme struct for coexistence with code that has not yet
-/// been migrated to `NaimPalette`.
+/// Named theme colours (built-in themes and `[theme]` in the config).
+/// A theme sets every slot; the renderer draws from a subset of them.
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct Theme {
     pub bg: Color,

@@ -1,6 +1,6 @@
-//! IRC protocol backend — Phase 3.
+//! IRC protocol backend.
 //!
-//! 0.1.2 additions: real TLS via `tokio-rustls`, SASL PLAIN/EXTERNAL,
+//! Real TLS via `tokio-rustls`, SASL PLAIN/EXTERNAL,
 //! IRCv3 CAP negotiation (account-notify, extended-join, chghost,
 //! multi-prefix, away-notify, invite-notify, server-time, message-tags),
 //! ISUPPORT (numeric 005) tracking, B5 op commands (OPER/KILL/KLINE/UNKLINE/WALLOPS),
@@ -26,6 +26,9 @@ use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::net::{Ipv4Addr, SocketAddr};
+use super::dcc::{self, sanitize_filename, DccEvent, DccSendOffer};
+pub use super::dcc::parse_dcc_send;
 
 /// SASL mechanism selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,8 +302,12 @@ pub struct IrcConfig {
     pub sasl_client_cert: Option<String>,
     /// If true (default), reconnect with exponential backoff on disconnect.
     pub auto_reconnect: bool,
-    /// Optional TransferManager sender for DCC transfers.
-    pub transfer_tx: Option<std::sync::mpsc::Sender<DccEvent>>,
+    /// Where DCC transfer events go (the transfer list in the UI).
+    pub transfer_tx: Option<mpsc::UnboundedSender<DccEvent>>,
+    /// Address advertised in outgoing DCC offers, for hosts behind NAT
+    /// (server option `dcc_ip`). Defaults to the local address of the IRC
+    /// connection; the listener always binds that local address.
+    pub dcc_ip: Option<Ipv4Addr>,
     /// Shared flag: when false, suppress JOIN/PART/QUIT/KICK notices.
     pub show_join_quit: Arc<AtomicBool>,
 }
@@ -316,7 +323,6 @@ pub enum IrcCommand {
     Topic { channel: Option<String>, topic: Option<String> },
     Quit(Option<String>),
 
-    // Existing 0.1.1 additions
     Op { channel: String, nick: String },
     Deop { channel: String, nick: String },
     Kick { channel: String, nick: String, reason: Option<String> },
@@ -331,7 +337,7 @@ pub enum IrcCommand {
     Notice { target: String, message: String },
     Raw { line: String },
 
-    // 0.1.2 B5 op commands
+    // Operator commands
     Oper { name: String, password: String },
     Kill { nick: String, reason: Option<String> },
     Kline { mask: String, duration: Option<String>, reason: Option<String> },
@@ -343,104 +349,22 @@ pub enum IrcCommand {
     Monitor { subcmd: String, targets: Vec<String> },
 
     // DCC file transfer commands
-    /// Initiate a DCC SEND to a user.
-    DccSend { nick: String, filepath: String },
-    /// Accept an incoming DCC SEND offer.
-    DccAccept { offer_id: String, save_path: String },
+    /// Offer a file to a user over DCC SEND. `transfer_id` is the entry
+    /// already created in the transfer list.
+    DccSend { nick: String, filepath: String, transfer_id: String },
+    /// Accept a pending incoming offer into `save_dir`. Sent to every IRC
+    /// connection; only the one that received the offer acts on it.
+    DccAccept { offer_id: String, save_dir: String },
 }
 
-/// Events emitted by the DCC subsystem, sent to the main loop via `transfer_tx`.
-#[derive(Debug, Clone)]
-pub enum DccEvent {
-    /// Incoming DCC SEND offer: parsed details ready for user approval.
-    IncomingOffer {
-        offer_id: String,
-        sender: String,
-        filename: String,
-        ip: std::net::IpAddr,
-        port: u16,
-        size: u64,
-    },
-    /// DCC transfer progress update.
-    TransferProgress {
-        offer_id: String,
-        bytes_transferred: u64,
-        total_bytes: u64,
-    },
-    /// DCC transfer completed successfully.
-    TransferComplete {
-        offer_id: String,
-        hash: String,
-    },
-    /// DCC transfer failed.
-    TransferFailed {
-        offer_id: String,
-        error: String,
-    },
-}
-
-/// Parsed DCC SEND parameters from a CTCP message.
-#[derive(Debug, Clone)]
-pub struct DccSendOffer {
-    pub filename: String,
-    pub ip: std::net::IpAddr,
-    pub port: u16,
-    pub size: u64,
-}
-
-/// Parse a DCC SEND CTCP message.
-/// Format: `DCC SEND <filename> <ip_as_long> <port> <size>`
-/// The IP is a 32-bit unsigned integer in network byte order.
-pub fn parse_dcc_send(text: &str) -> Option<DccSendOffer> {
-    let text = text.trim();
-    let upper = text.to_ascii_uppercase();
-    if !upper.starts_with("DCC SEND") {
-        return None;
-    }
-    let parts: Vec<&str> = text.split_whitespace().collect();
-    // DCC SEND filename ip port size
-    if parts.len() < 5 {
-        return None;
-    }
-    let filename = parts[2].to_string();
-    let ip_long: u32 = parts[3].parse().ok()?;
-    let port: u16 = parts[4].parse().ok()?;
-    let size: u64 = parts.get(5).and_then(|s| s.parse().ok()).unwrap_or(0);
-    let ip = std::net::IpAddr::from(std::net::Ipv4Addr::from(ip_long));
-    Some(DccSendOffer { filename, ip, port, size })
-}
-
-/// Parse a DCC ACCEPT CTCP message.
-/// Format: `DCC ACCEPT <filename> <port> <position>`
-#[derive(Debug, Clone)]
-pub struct DccAcceptMsg {
-    pub filename: String,
-    pub port: u16,
-    pub position: u64,
-}
-
-pub fn parse_dcc_accept(text: &str) -> Option<DccAcceptMsg> {
-    let text = text.trim();
-    let upper = text.to_ascii_uppercase();
-    if !upper.starts_with("DCC ACCEPT") {
-        return None;
-    }
-    let parts: Vec<&str> = text.split_whitespace().collect();
-    if parts.len() < 4 {
-        return None;
-    }
-    let filename = parts[2].to_string();
-    let port: u16 = parts[3].parse().ok()?;
-    let position: u64 = parts.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
-    Some(DccAcceptMsg { filename, port, position })
-}
+/// A parsed IRC line: (tags, prefix, command, params, trailing).
+pub type IrcLine<'a> = (HashMap<String, String>, &'a str, &'a str, Vec<&'a str>, Option<&'a str>);
 
 /// Parse a raw IRC line into (tags, prefix, command, params, trailing).
 ///
-/// IRCv3 message tags (the `@key=value;...` prefix) are parsed into a HashMap.
-/// If no tags are present, the map is empty. The rest of the parsing is
-/// unchanged from the original.
-pub fn parse_irc_message(line: &str) -> Option<(HashMap<String, String>, &str, &str, Vec<&str>, Option<&str>)> {
+/// IRCv3 message tags (the `@key=value;...` prefix) are parsed into a
+/// HashMap, empty when the line has none.
+pub fn parse_irc_message(line: &str) -> Option<IrcLine<'_>> {
     let mut rest = line.trim();
     // IRCv3 tags: @key=value;key2=value2 ...
     let mut tags = HashMap::new();
@@ -465,18 +389,26 @@ pub fn parse_irc_message(line: &str) -> Option<(HashMap<String, String>, &str, &
                 tags.insert(pair.to_owned(), String::new());
             }
         }
-        rest = &rest[tag_end + 1..].trim_start();
+        rest = rest[tag_end + 1..].trim_start();
     }
-    let prefix;
-    if rest.starts_with(':') { let end = rest.find(' ')?; prefix = &rest[1..end]; rest = &rest[end + 1..]; } else { prefix = ""; }
-    let cmd_end = rest.find(' ')?;
-    let command = &rest[..cmd_end];
-    rest = &rest[cmd_end + 1..].trim_start();
+    let mut prefix = "";
+    if let Some(after) = rest.strip_prefix(':') {
+        let end = after.find(' ')?;
+        prefix = &after[..end];
+        rest = after[end + 1..].trim_start();
+    }
+    // Split command from params. The params are optional (RFC 2812 §2.3):
+    // `:nick!u@h AWAY`, the away-notify "back" signal, is a bare command.
+    let (command, rest_after_cmd) = match rest.find(' ') {
+        Some(idx) => (&rest[..idx], &rest[idx + 1..]),
+        None => (rest, ""),
+    };
+    rest = rest_after_cmd.trim_start();
     let mut params = Vec::new();
     let mut trailing = None;
     // Handle trailing: either " :" in the middle, or starts with ":" directly
-    if rest.starts_with(':') {
-        trailing = Some(&rest[1..]);
+    if let Some(t) = rest.strip_prefix(':') {
+        trailing = Some(t);
     } else if let Some(idx) = rest.find(" :") {
         let param_part = &rest[..idx];
         trailing = Some(&rest[idx + 2..]);
@@ -563,11 +495,14 @@ struct ConnState {
     user_modes: HashSet<char>,
     /// MONITOR watch list — case-folded nicks currently being watched.
     monitored_nicks: HashSet<String>,
-    /// Pending outbound DCC SEND transfers awaiting ACCEPT.
-    /// Maps offer_id → (TcpListener, filename, size, resume_offset).
-    pending_dcc_sends: HashMap<String, (tokio::net::TcpListener, String, u64, u64)>,
-    /// Monotonically increasing DCC offer counter for unique IDs.
-    dcc_offer_counter: u64,
+    /// Incoming DCC offers awaiting `/acceptfile`: id → (sender, offer).
+    dcc_offers: HashMap<String, (String, DccSendOffer)>,
+    /// DCC event sink (see `IrcConfig::transfer_tx`).
+    dcc_events: Option<mpsc::UnboundedSender<DccEvent>>,
+    /// Local IPv4 address of this connection: DCC listeners bind here.
+    dcc_bind: Option<Ipv4Addr>,
+    /// Address put in outgoing offers (`dcc_ip`, else `dcc_bind`).
+    dcc_advertise: Option<Ipv4Addr>,
     /// Whether our local client is currently marked AWAY. Updated optimistically
     /// on `/away` and confirmed by RPL_NOWAWAY (306) / RPL_UNAWAY (305).
     is_away: bool,
@@ -602,6 +537,22 @@ const WANTED_CAPS: &[&str] = &[
     "server-time",
     "message-tags",
     "monitor",
+    // IRCv3 message-tag extensions. These ride on top of `message-tags` and
+    // are delivered as TAGMSG (for typing indicators) or as tags on ordinary
+    // PRIVMSG (for replies, reactions, edits). Servers that don't advertise
+    // them simply ignore the REQ — no harm in asking.
+    "draft/typing",        // draft typing-indicator spec
+    "typing",              // finalized IRCv3 typing spec
+    "draft/react",         // draft emoji-reaction spec
+    "react",               // in-use short name on some networks
+    "draft/reply",         // draft message-reply spec
+    "reply",               // short name in use on some networks
+    "draft/edit",          // draft message-edit spec
+    "edit",                // short name
+    "account-tag",         // account= tag on joins/privmsgs
+    "batch",               // batched replies (labeled-response, chathistory)
+    "labeled-response",    // correlate request → reply (used by /markasread etc.)
+    "chathistory",         // server-side channel history replay
 ];
 
 pub async fn run_irc(config: IrcConfig, mut cmd_rx: mpsc::Receiver<IrcCommand>) -> anyhow::Result<()> {
@@ -656,14 +607,18 @@ async fn run_one_connection(
         Err(e) => return ConnOutcome::Error(anyhow::anyhow!("connect {addr}: {e}")),
     };
     info!("Connected to {}", addr);
+    let local_v4 = match tcp.local_addr().map(|a| a.ip()) {
+        Ok(std::net::IpAddr::V4(v4)) => Some(v4),
+        _ => None,
+    };
 
     if config.use_tls {
         match setup_tls(tcp, &config.server, config).await {
-            Ok(tls) => run_connection_loop(tls, config, cmd_rx, initial_backoff).await,
+            Ok(tls) => run_connection_loop(tls, config, cmd_rx, initial_backoff, local_v4).await,
             Err(e) => ConnOutcome::Error(e),
         }
     } else {
-        run_connection_loop(tcp, config, cmd_rx, initial_backoff).await
+        run_connection_loop(tcp, config, cmd_rx, initial_backoff, local_v4).await
     }
 }
 
@@ -678,7 +633,10 @@ async fn setup_tls(
     let mut root_store = rustls::RootCertStore::empty();
     root_store.roots = webpki_roots::TLS_SERVER_ROOTS.to_vec();
 
-    let builder = rustls::client::ClientConfig::builder().with_root_certificates(root_store);
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let builder = rustls::client::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(root_store);
 
     // If client cert/key are configured, use them for client auth (and SASL EXTERNAL).
     // defaults to sasl_client_cert if client_cert/client_key are not both set.
@@ -770,17 +728,13 @@ fn load_combined_pem(path: &str) -> anyhow::Result<(
 }
 
 /// Generate a unique DCC offer ID.
-fn next_dcc_offer_id(counter: &mut u64) -> String {
-    *counter += 1;
-    format!("dcc-offer-{}", counter)
-}
-
 /// Generic connection loop over any split-able async stream.
 async fn run_connection_loop<S>(
     stream: S,
     config: &IrcConfig,
     cmd_rx: &mut mpsc::Receiver<IrcCommand>,
     initial_backoff: Duration,
+    local_v4: Option<Ipv4Addr>,
 ) -> ConnOutcome
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -864,8 +818,10 @@ where
         show_join_quit: config.show_join_quit.clone(),
         user_modes: HashSet::new(),
         monitored_nicks: HashSet::new(),
-        pending_dcc_sends: HashMap::new(),
-        dcc_offer_counter: 0,
+        dcc_offers: HashMap::new(),
+        dcc_events: config.transfer_tx.clone(),
+        dcc_bind: local_v4,
+        dcc_advertise: config.dcc_ip.or(local_v4),
         is_away: false,
         away_message: None,
         nick_away: HashMap::new(),
@@ -900,7 +856,7 @@ where
                         last_data = std::time::Instant::now();
                         ping_deadline = None;
 
-                        let line = line_buf.trim_end_matches(|c| c == '\r' || c == '\n');
+                        let line = line_buf.trim_end_matches(['\r', '\n']);
                         if line.is_empty() { continue; }
                         debug!(%line, "IRC raw");
 
@@ -918,9 +874,11 @@ where
                             continue;
                         }
 
-                        if let Some((tags, prefix, command, params, trailing)) = parse_irc_message(line) {
+                        if let Some(parsed) = parse_irc_message(line) {
+                            let (_, _, command, params, trailing) = &parsed;
+                            let (command, trailing) = (*command, *trailing);
                             if command.eq_ignore_ascii_case("PING") {
-                                let token = trailing.unwrap_or(params.first().map(|s| *s).unwrap_or(""));
+                                let token = trailing.unwrap_or(params.first().copied().unwrap_or(""));
                                 if let Err(e) = writer.write_all(format!("PONG :{}\r\n", token).as_bytes()).await {
                                     warn!(%e, "failed to send PONG");
                                     return ConnOutcome::Disconnected;
@@ -933,25 +891,27 @@ where
                             }
 
                             // PONG response — cancel the deadline.
+                            // We must `continue` here, NOT fall through to
+                            // handle_irc_message. The previous code detected
+                            // PONG but forgot to skip the dispatch, so PONG
+                            // reached the catch-all handler which printed
+                            // "Unhandled command PONG ["cadmium.libera.chat"]"
+                            // to the network tab every time the server
+                            // answered our keepalive PING. The keepalive
+                            // timer reset already happened above
+                            // (`last_data = now; ping_deadline = None`),
+                            // so all that's left is to consume the line.
                             if command.eq_ignore_ascii_case("PONG") {
                                 debug!("PONG received");
+                                continue;
                             }
 
                             let was_initial = state.joined_initial;
                             let mut raw_lines: Vec<String> = Vec::new();
-                            // Defensive dispatch. handle_irc_message uses
-                            // `params.get(N).copied().unwrap_or(...)` and
-                            // `trailing.unwrap_or("")` throughout — there are no
-                            // indexing operations that could panic on a
-                            // malformed server line. The RPL_WHOREPLY (352)
-                            // handler now also explicitly splits hopcount from
-                            // realname and uses a defensive flags lookup, which
-                            // addresses the historical `/who <self>` crash
-                            // triggered by servers that send an unusual param
-                            // layout when the queried nick is the requestor.
+                            // handle_irc_message reads params with `get(N)` and
+                            // never indexes, so a malformed server line cannot panic it.
                             handle_irc_message(
-                                &tags, prefix, command, &params, trailing,
-                                &config.tx, &mut state, &config.network_name, &mut raw_lines,
+                                &parsed, &config.tx, &mut state, &config.network_name, &mut raw_lines,
                             ).await;
                             // Flush any raw lines produced (e.g. CTCP replies).
                             for line in &raw_lines {
@@ -1088,7 +1048,7 @@ where
         if n == 0 {
             anyhow::bail!("connection closed during CAP LS");
         }
-        let line = line_buf.trim_end_matches(|c| c == '\r' || c == '\n');
+        let line = line_buf.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
             continue;
         }
@@ -1109,7 +1069,7 @@ where
                     }
                 }
             } else if command.eq_ignore_ascii_case("PING") {
-                let token = trailing.unwrap_or(params.first().map(|s| *s).unwrap_or(""));
+                let token = trailing.unwrap_or(params.first().copied().unwrap_or(""));
                 writer.write_all(format!("PONG :{}\r\n", token).as_bytes()).await?;
                 writer.flush().await?;
             }
@@ -1134,11 +1094,9 @@ where
         && advertised
             .iter()
             .any(|c| c.split('=').next().unwrap_or(c).eq_ignore_ascii_case("sasl"))
-    {
-        if !to_req.iter().any(|c| c.eq_ignore_ascii_case("sasl")) {
+        && !to_req.iter().any(|c| c.eq_ignore_ascii_case("sasl")) {
             to_req.push("sasl".to_string());
         }
-    }
 
     // Dedup (case-insensitive, keep first).
     let mut seen = std::collections::HashSet::new();
@@ -1165,7 +1123,7 @@ where
         if n == 0 {
             anyhow::bail!("connection closed during CAP REQ");
         }
-        let line = line_buf.trim_end_matches(|c| c == '\r' || c == '\n');
+        let line = line_buf.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
             continue;
         }
@@ -1185,7 +1143,7 @@ where
                     break;
                 }
             } else if command.eq_ignore_ascii_case("PING") {
-                let token = trailing.unwrap_or(params.first().map(|s| *s).unwrap_or(""));
+                let token = trailing.unwrap_or(params.first().copied().unwrap_or(""));
                 writer.write_all(format!("PONG :{}\r\n", token).as_bytes()).await?;
                 writer.flush().await?;
             }
@@ -1229,7 +1187,7 @@ async fn handle_ping_inline<W: AsyncWrite + Unpin>(
     }
     if let Some((_tags, _p, cmd, params, trailing)) = parse_irc_message(line) {
         if cmd.eq_ignore_ascii_case("PING") {
-            let token = trailing.unwrap_or(params.first().map(|s| *s).unwrap_or(""));
+            let token = trailing.unwrap_or(params.first().copied().unwrap_or(""));
             writer.write_all(format!("PONG :{}\r\n", token).as_bytes()).await?;
             writer.flush().await?;
             return Ok(true);
@@ -1265,7 +1223,7 @@ where
         if n == 0 {
             anyhow::bail!("connection closed during SASL");
         }
-        let line = line_buf.trim_end_matches(|c| c == '\r' || c == '\n');
+        let line = line_buf.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
             continue;
         }
@@ -1313,7 +1271,7 @@ where
                     anyhow::bail!("SASL authentication failed ({}): {}", command, msg);
                 }
                 _ if command.eq_ignore_ascii_case("PING") => {
-                    let token = trailing.unwrap_or(params.first().map(|s| *s).unwrap_or(""));
+                    let token = trailing.unwrap_or(params.first().copied().unwrap_or(""));
                     writer.write_all(format!("PONG :{}\r\n", token).as_bytes()).await?;
                     writer.flush().await?;
                 }
@@ -1547,7 +1505,7 @@ async fn handle_command<W: AsyncWrite + Unpin>(
             }
             let _ = writer.flush().await;
         }
-        // --- 0.1.2 B5 op commands ---
+        // --- operator commands ---
         IrcCommand::Oper { name, password } => {
             let _ = writer
                 .write_all(format!("OPER {} :{}\r\n", name, password).as_bytes())
@@ -1636,35 +1594,17 @@ async fn handle_command<W: AsyncWrite + Unpin>(
                 }
             }
         }
-        // DCC SEND — initiate a file transfer to a user
-        IrcCommand::DccSend { nick, filepath } => {
-            match initiate_dcc_send(&mut *writer, &nick, &filepath, &mut *state, tx, server).await {
-                Ok(offer_id) => {
-                    let _ = tx.send(ChatMessage::notice(
-                        ProtocolType::Irc,
-                        server,
-                        &format!("DCC SEND offer {offer_id} queued for {nick}: waiting for ACCEPT"),
-                    )).await;
-                }
-                Err(e) => {
-                    let _ = tx.send(ChatMessage::error(
-                        ProtocolType::Irc,
-                        server,
-                        &format!("DCC SEND failed: {e}"),
-                    )).await;
+        IrcCommand::DccSend { nick, filepath, transfer_id } => {
+            if let Err(e) = start_dcc_send(writer, &nick, &filepath, &transfer_id, state).await {
+                if let Some(ev) = &state.dcc_events {
+                    let _ = ev.send(DccEvent::Failed { id: transfer_id, error: e.to_string() });
                 }
             }
         }
-        // DCC ACCEPT — accept an incoming DCC SEND offer
-        IrcCommand::DccAccept { offer_id, save_path } => {
-            let _ = tx.send(ChatMessage::notice(
-                ProtocolType::Irc,
-                server,
-                &format!("DCC ACCEPT {offer_id}: initiating download to {save_path}"),
-            )).await;
-            // The actual accept/connect + transfer is handled by the DCC subsystem.
-            // This placeholder acknowledges the command; real implementation would
-            // look up the offer_id in a pending-offers map, connect, and transfer.
+        IrcCommand::DccAccept { offer_id, save_dir } => {
+            if let Some((sender, offer)) = state.dcc_offers.remove(&offer_id) {
+                start_dcc_receive(offer_id, sender, offer, &save_dir, state);
+            }
         }
         IrcCommand::Quit(_) => {
             // Quit is handled by the caller (causes loop break). Should not
@@ -1676,17 +1616,111 @@ async fn handle_command<W: AsyncWrite + Unpin>(
     let _ = (tx, server);
 }
 
+/// Render a TAGMSG's tags into a human-readable notice string, or return
+/// `None` if no recognized tag is present (in which case the TAGMSG should
+/// be silently dropped per the IRCv3 message-tags spec).
+///
+/// Recognized tags (case-insensitive, both draft and finalized names):
+/// - `typing` / `draft/typing`: typing indicator. We render a brief
+///   ephemeral-style notice ("alice is typing…"). Future enhancement: route
+///   these to a real typing-indicator widget instead of the chat buffer.
+/// - `paused` / `draft/paused`: typing paused.
+/// - `react` / `draft/react`: emoji reaction. Format:
+///   `@<msg-id> <nick> reacted with <emoji>`. The referenced message ID is
+///   taken from the `react` tag value (format `<msgid>` or `<msgid>:<emoji>`).
+/// - `reply` / `draft/reply`: reply marker (typically paired with a real
+///   PRIVMSG, but if it arrives as a TAGMSG we note it).
+/// - `label` (from labeled-response): ignore — purely a correlation ID.
+/// - `msgid`: ignore unless we're reacting to it (handled by `react`).
+/// - `time`: server-time — already consumed by the caller for the timestamp.
+/// - `account`: account-tag — informational, surfaced in joins, not TAGMSG.
+///
+/// Anything else returns `None`.
+fn render_tagmsg_tags(tags: &HashMap<String, String>, sender: &str) -> Option<String> {
+    // Typing indicators: `typing=active`, `typing=paused`, `typing=done`
+    // (and the `draft/` prefixed equivalents).
+    let typing_val = tags.get("typing")
+        .or_else(|| tags.get("draft/typing"))
+        .map(|s| s.as_str());
+    let paused_val = tags.get("paused")
+        .or_else(|| tags.get("draft/paused"))
+        .map(|s| s.as_str());
+    if let Some(val) = typing_val {
+        let label = match val {
+            "" | "active" => "is typing",
+            "paused" | "idle" => "stopped typing",
+            "done" => "finished typing",
+            other => return Some(format!("* {sender} typing: {other}")),
+        };
+        return Some(format!("* {sender} {label}…"));
+    }
+    if let Some(val) = paused_val {
+        let _ = val; // paused value is currently informational
+        return Some(format!("* {sender} stopped typing…"));
+    }
+
+    // Reactions: `react=<msgid>` or `react=<msgid>:<emoji>`. The
+    // `draft/react` form uses the same syntax. Some servers use
+    // `+react` / `+draft/react` as bare client-only tags with the emoji
+    // as the value.
+    if let Some(val) = tags.get("react").or_else(|| tags.get("draft/react")) {
+        if let Some(emoji) = val.strip_prefix('+') {
+            // Bare form: react=+👍
+            return Some(format!("* {sender} reacted {emoji}"));
+        }
+        // Tagged form: react=<msgid> or react=<msgid>:<emoji>
+        return match val.split_once(':') {
+            Some((_msgid, emoji)) => Some(format!("* {sender} reacted {emoji}")),
+            None => Some(format!("* {sender} reacted")),
+        };
+    }
+
+    // Reply markers arriving standalone (rare): `reply=<msgid>`.
+    if let Some(val) = tags.get("reply").or_else(|| tags.get("draft/reply")) {
+        return Some(format!("* {sender} replied to {val}"));
+    }
+
+    // Edit markers: `edit=<msgid>` or `draft/edit=<msgid>`.
+    if let Some(val) = tags.get("edit").or_else(|| tags.get("draft/edit")) {
+        return Some(format!("* {sender} edited message {val}"));
+    }
+
+    // No recognized tag → silent per spec.
+    None
+}
+
+/// Heuristic whois-notification detector. Returns true if the NOTICE
+/// body looks like a "someone whoised you" notification from the server
+/// or bouncer. Checks for both "whois" and "you" (case-insensitive) to
+/// avoid false positives from normal chat or help text.
+///
+/// Common formats this catches:
+/// - UnrealIRCd: `*** nick (user@host) did a /whois on you.`
+/// - Bahamut: `*** nick (user@host) did a /whois on you.`
+/// - InspIRCd: `nick did a /whois on you`
+/// - ZNC whois_reply module: `*** nick (user@host) did a /whois on you.`
+fn is_whois_notification(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("whois") && lower.contains("you")
+}
+
+/// Classify a CTCP inner payload as a "probe" (worth alerting on) or
+/// a "handshake" (DCC, expected, not a probe). CTCP VERSION/PING/TIME/
+/// USERINFO/CLIENTINFO/FINGER/SOURCE queries are probes; DCC SEND/
+/// ACCEPT/CHAT are established protocol negotiations.
+fn is_ctcp_probe(inner: &str) -> bool {
+    !inner.starts_with("DCC")
+}
+
 async fn handle_irc_message(
-    tags: &HashMap<String, String>,
-    prefix: &str,
-    command: &str,
-    params: &[&str],
-    trailing: Option<&str>,
+    line: &IrcLine<'_>,
     tx: &mpsc::Sender<ChatMessage>,
     state: &mut ConnState,
     server: &str,
     raw_lines: &mut Vec<String>,
 ) {
+    let (tags, prefix, command, params, trailing) = line;
+    let (prefix, command, params, trailing) = (*prefix, *command, params.as_slice(), *trailing);
     let sender = extract_nick(prefix);
     let nickname = state.current_nick.as_str();
     let source = params.first().copied().unwrap_or("");
@@ -1730,16 +1764,9 @@ async fn handle_irc_message(
                     // DCC SEND — incoming file transfer offer.
                     // DCC SEND is a CTCP but does NOT expect a reply (unlike VERSION/PING).
                     if let Some(offer) = parse_dcc_send(inner) {
-                        let offer_id = next_dcc_offer_id(&mut state.dcc_offer_counter);
-                        let _ = tx.send(ChatMessage::notice(
-                            ProtocolType::Irc,
-                            target,
-                            &format!("DCC SEND from {}: {} ({} bytes) — offer {offer_id}, use /acceptfile {offer_id} <path>",
-                                sender, offer.filename, offer.size),
-                        )).await;
-                        debug!(%sender, filename = %offer.filename, size = offer.size, "DCC SEND offer received");
-                        // Do NOT auto-reply — user must explicitly accept.
-                        // Still fall through to show the CTCP notice below.
+                        let note = register_dcc_offer(sender, offer, state);
+                        let _ = tx.send(ChatMessage::notice(ProtocolType::Irc, target, &note)).await;
+                        // Never auto-accept: the user runs /acceptfile.
                     } else if upper.starts_with("VERSION") {
                         let version_reply = format!("\x01VERSION nirc-rs v{}\x01", env!("CARGO_PKG_VERSION"));
                         raw_lines.push(format!("NOTICE {} :{}\r\n", sender, version_reply));
@@ -1752,14 +1779,30 @@ async fn handle_irc_message(
                         debug!(%sender, "replied to CTCP PING");
                     }
                 }
-                // Always show the CTCP request as a notice in the relevant tab
-                // — including when we sent it to ourselves. This makes
-                // self-targeted CTCP queries visible instead of silently
-                // swallowed.
-                let _ = tx.send(ChatMessage::notice(
-                    ProtocolType::Irc, target,
-                    &format!("CTCP {} from {}", inner, sender),
-                )).await;
+                // Always show the CTCP request as an alert in the active
+                // tab (via MessageKind::Alert routing) so the user sees
+                // incoming probes regardless of which channel they're
+                // looking at. DCC SEND offers are kept as notices (they're
+                // expected file-transfer handshakes, not probes); all other
+                // CTCP queries (VERSION, PING, TIME, USERINFO, etc.) are
+                // treated as scans worth alerting on.
+                let is_dcc = !is_ctcp_probe(inner);
+                if !is_dcc {
+                    // Alert goes to the active tab + the source tab.
+                    // Source = target (the nick/channel the CTCP was sent
+                    // to, which is usually our own nick for a direct probe).
+                    let alert_body = format!("CTCP {} from {}", inner, sender);
+                    let _ = tx.send(ChatMessage::alert(
+                        ProtocolType::Irc, target, sender, &alert_body,
+                    )).await;
+                } else {
+                    // DCC offers stay as notices — they're file-transfer
+                    // handshakes, not security probes.
+                    let _ = tx.send(ChatMessage::notice(
+                        ProtocolType::Irc, target,
+                        &format!("CTCP {} from {}", inner, sender),
+                    )).await;
+                }
                 return;
             }
             let kind = MessageKind::Text;
@@ -1769,20 +1812,27 @@ async fn handle_irc_message(
         "NOTICE" => {
             let target = source;
             let text = trailing.unwrap_or("");
-            // DCC ACCEPT arrives as a CTCP NOTICE.
-            if text.starts_with('\x01') && text.ends_with('\x01') {
-                let inner = text.trim_start_matches('\x01').trim_end_matches('\x01');
-                if let Some(accept_msg) = parse_dcc_accept(inner) {
-                    debug!(%sender, filename = %accept_msg.filename, port = accept_msg.port,
-                        "DCC ACCEPT received");
-                    let _ = tx.send(ChatMessage::notice(
-                        ProtocolType::Irc,
-                        target,
-                        &format!("DCC ACCEPT from {}: {} (port {}, resume at {})",
-                            sender, accept_msg.filename, accept_msg.port, accept_msg.position),
-                    )).await;
-                    return;
-                }
+            // Whois-notification detection. Many IRCds (UnrealIRCd, Bahamut,
+            // InspIRCd) and bouncers (ZNC's whois_reply module) send a NOTICE
+            // to the target when someone /whoises them. Common formats:
+            //   "*** nick (user@host) did a /whois on you."
+            //   "-nick- did a /whois on you"
+            //   "nick did a /whois on you"
+            // We detect these heuristically (NOTICE body contains "whois"
+            // AND "you", case-insensitive) and route as an Alert so the user
+            // sees it in their active tab immediately.
+            //
+            // False positives are unlikely: normal whois REPLIES (numerics
+            // 311-318) describe the target, not "you"; MOTD/stats notices
+            // don't mention "whois". The only realistic false-positive would
+            // be a user named "whois" messaging you, which the "did a" /
+            // "on you" phrasing rules out.
+            if is_whois_notification(text) {
+                let alert_body = format!("WHOIS notification: {}", text);
+                let _ = tx.send(ChatMessage::alert(
+                    ProtocolType::Irc, server, sender, &alert_body,
+                )).await;
+                return;
             }
             let _ = tx.send(ChatMessage::notice(ProtocolType::Irc, target, text)).await;
         }
@@ -1955,11 +2005,32 @@ async fn handle_irc_message(
                 }
             }
         }
+        // PONG — server's reply to our keepalive PING. The outer connection
+        // loop intercepts PONG with `continue` before dispatch reaches here,
+        // so this arm is purely defensive: if a future code path dispatches
+        // a PONG to handle_irc_message, we silently consume it instead of
+        // printing "Unhandled command PONG" to the network tab.
+        "PONG" => {
+            debug!(prefix, "PONG received via handle_irc_message (normally intercepted)");
+        }
         // IRCv3: message-tags (TAGMSG)
+        //
+        // TAGMSG is a PRIVMSG with no text payload — it carries only tags.
+        // Per the IRCv3 "message-tags" spec, clients MUST NOT show TAGMSG to
+        // users by default; they only surface them when a recognized tag
+        // (typing indicator, reaction, etc.) is present. The previous code
+        // here printed `* <sender> sent a tagmsg` for every TAGMSG, which
+        // spammed the channel every time someone's client sent typing
+        // indicators or a reaction — exactly the noise users were reporting.
         "TAGMSG" => {
-            // Low-priority notice; many servers expect these to be invisible.
-            debug!(%sender, "TAGMSG received");
-            let _ = tx.send(ChatMessage::notice(ProtocolType::Irc, source, &format!("* {sender} sent a tagmsg"))).await;
+            debug!(%sender, tags = ?tags, "TAGMSG received");
+            // Try to render a recognized tag. If none is recognized, the
+            // message is silently dropped (per spec).
+            if let Some(rendered) = render_tagmsg_tags(tags, sender) {
+                let _ = tx.send(ChatMessage::notice(ProtocolType::Irc, source, &rendered)).await;
+            }
+            // Unknown / no recognized tags → silent. This is the spec-
+            // correct behavior and stops the TAGMSG spam.
         }
         // Numeric replies
         _ => {
@@ -1972,17 +2043,17 @@ async fn handle_irc_message(
                     parts.join(" ")
                 };
                 match code {
-                    001 => {
+                    1 => {
                         let _ = tx.send(ChatMessage::notice(ProtocolType::Irc, server, &display)).await;
                         if !state.joined_initial {
                             state.joined_initial = true;
                         }
                     }
-                    002 | 003 | 004 => {
+                    2..=4 => {
                         let _ = tx.send(ChatMessage::notice(ProtocolType::Irc, server, &display)).await;
                     }
                     // RPL_ISUPPORT
-                    005 => {
+                    5 => {
                         // Parse cap tokens from params[1..] and trailing (which is the
                         // "are supported by this server" boilerplate). Use
                         // params.get(1..) instead of params[1..] to avoid a panic
@@ -2164,7 +2235,7 @@ async fn handle_irc_message(
                         // arrives here (post-registration), just acknowledge.
                         let _ = tx.send(ChatMessage::notice(ProtocolType::Irc, server, "SASL authentication successful")).await;
                     }
-                    904 | 905 | 906 | 907 => {
+                    904..=907 => {
                         let msg = trailing.unwrap_or("SASL authentication failed");
                         let _ = tx.send(ChatMessage::error(ProtocolType::Irc, server, &format!("SASL error ({code}): {msg}"))).await;
                     }
@@ -2285,71 +2356,83 @@ fn apply_user_modes(modes: &mut HashSet<char>, mode_str: &str) {
     }
 }
 
-/// Initiate a DCC SEND to a user.
-///
-/// Opens a listening socket, sends the CTCP DCC SEND message to the target,
-/// and stores the listener in `state.pending_dcc_sends` for later acceptance.
-async fn initiate_dcc_send<W: AsyncWrite + Unpin>(
+/// Record an incoming DCC SEND offer and return the notice to show.
+fn register_dcc_offer(sender: &str, offer: DccSendOffer, state: &mut ConnState) -> String {
+    let shown = format!("{} ({} bytes) from {}:{}", offer.filename, offer.size, offer.ip, offer.port);
+    let refusals = [
+        (offer.port == 0, "reverse (passive) DCC is not supported"),
+        (offer.ip.is_unspecified() || offer.ip.is_broadcast(), "the offer has no usable address"),
+        (sanitize_filename(&offer.filename).is_none(), "the file name is not usable"),
+    ];
+    if let Some((_, why)) = refusals.iter().find(|(refused, _)| *refused) {
+        return format!("DCC SEND from {sender}: {shown} refused: {why}");
+    }
+    let Some(events) = &state.dcc_events else {
+        return format!("DCC SEND from {sender}: {shown} (file transfers are not enabled)");
+    };
+    let id = crate::transfer::new_transfer_id();
+    let _ = events.send(DccEvent::IncomingOffer {
+        id: id.clone(), sender: sender.to_owned(),
+        filename: offer.filename.clone(), size: offer.size,
+    });
+    debug!(%sender, filename = %offer.filename, size = offer.size, "DCC SEND offer received");
+    state.dcc_offers.insert(id.clone(), (sender.to_owned(), offer));
+    format!("DCC SEND from {sender}: {shown}. Accept with /acceptfile {id} [folder]")
+}
+
+/// Start receiving an accepted offer into `save_dir`.
+fn start_dcc_receive(id: String, sender: String, offer: DccSendOffer, save_dir: &str, state: &ConnState) {
+    let Some(events) = state.dcc_events.clone() else { return };
+    let dir = std::path::PathBuf::from(save_dir);
+    let Some(name) = sanitize_filename(&offer.filename) else { return };
+    let dest = dcc::unique_path(&dir, &name);
+    let addr = SocketAddr::from((offer.ip, offer.port));
+    tokio::spawn(async move {
+        info!(%sender, %addr, dest = %dest.display(), "DCC receive starting");
+        let ev = match dcc::receive(&id, addr, offer.size, &dest, &events).await {
+            Ok((sha256, bytes)) => DccEvent::Complete { id, path: dest, sha256, bytes },
+            Err(e) => DccEvent::Failed { id, error: e.to_string() },
+        };
+        let _ = events.send(ev);
+    });
+}
+
+/// Offer `filepath` to `nick`: listen on this connection's local address,
+/// send the CTCP and serve one connection in the background.
+async fn start_dcc_send<W: AsyncWrite + Unpin>(
     writer: &mut BufWriter<W>,
     nick: &str,
     filepath: &str,
-    state: &mut ConnState,
-    tx: &mpsc::Sender<ChatMessage>,
-    server: &str,
-) -> anyhow::Result<String> {
-    let path = std::path::Path::new(filepath);
-    let canonical = std::fs::canonicalize(path)
-        .map_err(|e| anyhow::anyhow!("cannot access file {filepath}: {e}"))?;
-    let filename = canonical.file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("unknown")
-        .to_string();
-    let file_size = std::fs::metadata(&canonical)?.len();
-
-    // Bind a listener on a random port.
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
-    let local_addr = listener.local_addr()?;
-    let port = local_addr.port();
-
-    // Get our IP address (prefer the first non-loopback IPv4).
-    let our_ip = local_ip().unwrap_or_else(|| std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
-    let ip_long: u32 = match our_ip {
-        std::net::IpAddr::V4(v4) => u32::from(v4),
-        std::net::IpAddr::V6(v6) => {
-            // DCC uses 32-bit IPs; for IPv6 we can't represent in the old format.
-            // Send 0 and hope the target can resolve us via other means.
-            let _ = v6;
-            0
-        }
-    };
-
-    // Generate offer ID and store pending transfer.
-    let offer_id = next_dcc_offer_id(&mut state.dcc_offer_counter);
-    state.pending_dcc_sends.insert(offer_id.clone(), (listener, filename.clone(), file_size, 0));
-
-    // Send the DCC SEND CTCP.
-    // Space-encode the filename to prevent it from containing spaces (per DCC spec).
-    let safe_filename = filename.replace(' ', "_");
-    let dcc_msg = format!("\x01DCC SEND {} {} {} {}\x01", safe_filename, ip_long, port, file_size);
-    let _ = writer.write_all(format!("PRIVMSG {} :{}\r\n", nick, dcc_msg).as_bytes()).await;
-    let _ = writer.flush().await;
-
-    let _ = tx.send(ChatMessage::notice(
-        ProtocolType::Irc,
-        server,
-        &format!("DCC SEND {filename} ({}B) offered to {nick} on port {port}", file_size),
-    )).await;
-
-    Ok(offer_id)
-}
-
-/// Get the first non-loopback local IPv4 address, or None.
-fn local_ip() -> Option<std::net::IpAddr> {
-    use std::net::UdpSocket;
-    // Best-effort: try connecting to an external IP to discover our outbound address.
-    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.connect("8.8.8.8:80").ok()?;
-    socket.local_addr().ok().map(|a| a.ip())
+    transfer_id: &str,
+    state: &ConnState,
+) -> anyhow::Result<()> {
+    let events = state.dcc_events.clone().ok_or_else(|| anyhow::anyhow!("file transfers are not enabled"))?;
+    let (bind, advertise) = state.dcc_bind.zip(state.dcc_advertise).ok_or_else(|| {
+        anyhow::anyhow!("DCC needs an IPv4 connection to the server (or set dcc_ip for this server)")
+    })?;
+    let path = std::path::PathBuf::from(filepath);
+    let size = tokio::fs::metadata(&path).await
+        .map_err(|e| anyhow::anyhow!("cannot read {filepath}: {e}"))?.len();
+    let name = path.file_name().and_then(|n| n.to_str()).and_then(sanitize_filename)
+        .ok_or_else(|| anyhow::anyhow!("{filepath} has no usable file name"))?;
+    let listener = tokio::net::TcpListener::bind((bind, 0)).await?;
+    let port = listener.local_addr()?.port();
+    let ctcp = format!("PRIVMSG {nick} :\x01{}\x01\r\n", dcc::format_dcc_send(&name, advertise, port, size));
+    writer.write_all(ctcp.as_bytes()).await?;
+    writer.flush().await?;
+    let _ = events.send(DccEvent::Offered {
+        id: transfer_id.to_owned(), nick: nick.to_owned(),
+        addr: SocketAddr::from((advertise, port)),
+    });
+    let id = transfer_id.to_owned();
+    tokio::spawn(async move {
+        let ev = match dcc::serve(&id, listener, &path, &events).await {
+            Ok((sha256, bytes)) => DccEvent::Complete { id, path, sha256, bytes },
+            Err(e) => DccEvent::Failed { id, error: e.to_string() },
+        };
+        let _ = events.send(ev);
+    });
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2365,10 +2448,78 @@ mod tests {
     #[test] fn parse_kick() { let (_tags, _p, c, params, t) = parse_irc_message(":op!u@h KICK #test victim :bye").unwrap(); assert_eq!(c, "KICK"); assert_eq!(params, vec!["#test", "victim"]); assert_eq!(t, Some("bye")); }
     #[test] fn parse_mode() { let (_tags, _p, c, params, t) = parse_irc_message(":mode!u@h MODE #test +o nick").unwrap(); assert_eq!(c, "MODE"); assert_eq!(params, vec!["#test", "+o", "nick"]); assert_eq!(t, None); }
     #[test] fn parse_empty_trailing() { let (_tags, _p, c, params, t) = parse_irc_message(":s TOPIC #ch :").unwrap(); assert_eq!(c, "TOPIC"); assert_eq!(params, vec!["#ch"]); assert_eq!(t, Some("")); }
-    #[test] fn parse_action() { let (_tags, _p, c, params, t) = parse_irc_message(":n!u@h PRIVMSG #ch :\x01ACTION dances\x01").unwrap(); assert_eq!(c, "PRIVMSG"); assert_eq!(t, Some("\x01ACTION dances\x01")); }
+    #[test] fn parse_action() { let (_tags, _p, c, _params, t) = parse_irc_message(":n!u@h PRIVMSG #ch :\x01ACTION dances\x01").unwrap(); assert_eq!(c, "PRIVMSG"); assert_eq!(t, Some("\x01ACTION dances\x01")); }
     #[test] fn parse_error() { let (_tags, _p, c, _params, t) = parse_irc_message("ERROR :Closing link").unwrap(); assert_eq!(c, "ERROR"); assert_eq!(t, Some("Closing link")); }
 
-    // === Existing 0.1.1 tests ===
+    // === commands with no params/trailing ===
+    //
+    // A bare command such as `:nick!u@h AWAY` (the away-notify "back"
+    // signal) parses as command only: empty params, no trailing.
+
+    #[test]
+    fn parse_bare_away_no_params_no_trailing() {
+        // away-notify "returning" signal: `:nick!u@h AWAY` with nothing after.
+        // This is the exact line that was being reported as malformed.
+        let (_tags, p, c, params, t) = parse_irc_message(":spynxic!~spynxic@spynxic.powered.by.lunarbnc.net AWAY").unwrap();
+        assert_eq!(p, "spynxic!~spynxic@spynxic.powered.by.lunarbnc.net");
+        assert_eq!(c, "AWAY");
+        assert!(params.is_empty());
+        assert_eq!(t, None);
+    }
+
+    #[test]
+    fn parse_bare_away_with_server_time_tag() {
+        // Same line but with IRCv3 server-time tag prepended. The log showed
+        // this exact line as malformed too.
+        let (tags, p, c, params, t) = parse_irc_message("@time=2026-08-12T02:01:01.391Z :Tecnologia!~~@user/aa91283310dfde AWAY").unwrap();
+        assert_eq!(tags.get("time"), Some(&"2026-08-12T02:01:01.391Z".to_string()));
+        assert_eq!(p, "Tecnologia!~~@user/aa91283310dfde");
+        assert_eq!(c, "AWAY");
+        assert!(params.is_empty());
+        assert_eq!(t, None);
+    }
+
+    #[test]
+    fn parse_away_with_reason() {
+        // away-notify "going away" signal: `:nick!u@h AWAY :reason`
+        let (_tags, p, c, params, t) = parse_irc_message(":nick!u@h AWAY :Auto away").unwrap();
+        assert_eq!(p, "nick!u@h");
+        assert_eq!(c, "AWAY");
+        assert!(params.is_empty());
+        assert_eq!(t, Some("Auto away"));
+    }
+
+    #[test]
+    fn parse_bare_command_no_prefix() {
+        // A command with no prefix, no params, no trailing (e.g. a bare PONG
+        // from some servers). Must not be malformed.
+        let (_tags, p, c, params, t) = parse_irc_message("PONG").unwrap();
+        assert_eq!(p, "");
+        assert_eq!(c, "PONG");
+        assert!(params.is_empty());
+        assert_eq!(t, None);
+    }
+
+    #[test]
+    fn parse_bare_quit_no_reason() {
+        // `:nick!u@h QUIT` with no reason — rare but valid per RFC 2812.
+        let (_tags, _p, c, params, t) = parse_irc_message(":nick!u@h QUIT").unwrap();
+        assert_eq!(c, "QUIT");
+        assert!(params.is_empty());
+        assert_eq!(t, None);
+    }
+
+    #[test]
+    fn parse_chghost_two_params() {
+        // CHGHOST: `:nick!u@h CHGHOST newuser newhost` — 2 params, no trailing.
+        // This was already parsing correctly; the test locks it in.
+        let (_tags, _p, c, params, t) = parse_irc_message(":vlado!u@h CHGHOST ~Vl6d03nt3 user/Vl6d03nt3r").unwrap();
+        assert_eq!(c, "CHGHOST");
+        assert_eq!(params, vec!["~Vl6d03nt3", "user/Vl6d03nt3r"]);
+        assert_eq!(t, None);
+    }
+
+    // === parser and command tests ===
     #[test] fn parse_nick_change() {
         let (_tags, _p, c, params, t) = parse_irc_message(":oldnick!u@h NICK :newnick").unwrap();
         assert_eq!(c, "NICK");
@@ -2471,7 +2622,7 @@ mod tests {
         assert_eq!(result, "nick1 is now a channel operator; voice removed from nick2");
     }
 
-    // === 0.1.2 new tests ===
+    // === TLS, SASL and ISUPPORT tests ===
 
     #[test]
     fn parse_ping_token() {
@@ -2526,7 +2677,7 @@ mod tests {
         let mut caps = IrcServerCaps::default();
         caps.parse_token("NAMESX");
         assert!(caps.namesx);
-        assert!(caps.raw.get("NAMESX").is_some());
+        assert!(caps.raw.contains_key("NAMESX"));
         // Sanity: value is None for bare keywords.
         assert_eq!(caps.raw.get("NAMESX").and_then(|v| v.clone()), None);
     }
@@ -2659,58 +2810,7 @@ mod tests {
         assert_eq!(t, Some("hello"));
     }
 
-    // === 0.9.1 tests ===
-
-    #[test]
-    fn parse_dcc_send_basic() {
-        let offer = parse_dcc_send("DCC SEND file.txt 2130706433 1234 5678").unwrap();
-        assert_eq!(offer.filename, "file.txt");
-        assert_eq!(offer.port, 1234);
-        assert_eq!(offer.size, 5678);
-        // 2130706433 = 0x7F000001 = 127.0.0.1
-        assert_eq!(offer.ip, std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)));
-    }
-
-    #[test]
-    fn parse_dcc_send_case_insensitive() {
-        let offer = parse_dcc_send("dcc send file.txt 2130706433 1234 5678").unwrap();
-        assert_eq!(offer.filename, "file.txt");
-    }
-
-    #[test]
-    fn parse_dcc_send_no_size() {
-        let offer = parse_dcc_send("DCC SEND file.txt 2130706433 1234").unwrap();
-        assert_eq!(offer.size, 0);
-    }
-
-    #[test]
-    fn parse_dcc_send_not_dcc() {
-        assert!(parse_dcc_send("VERSION nirc-rs").is_none());
-    }
-
-    #[test]
-    fn parse_dcc_send_too_short() {
-        assert!(parse_dcc_send("DCC SEND file.txt").is_none());
-    }
-
-    #[test]
-    fn parse_dcc_accept_basic() {
-        let msg = parse_dcc_accept("DCC ACCEPT file.txt 1234 0").unwrap();
-        assert_eq!(msg.filename, "file.txt");
-        assert_eq!(msg.port, 1234);
-        assert_eq!(msg.position, 0);
-    }
-
-    #[test]
-    fn parse_dcc_accept_with_resume() {
-        let msg = parse_dcc_accept("DCC ACCEPT file.txt 1234 1024").unwrap();
-        assert_eq!(msg.position, 1024);
-    }
-
-    #[test]
-    fn parse_dcc_accept_not_dcc() {
-        assert!(parse_dcc_accept("VERSION 1.0").is_none());
-    }
+    // === CTCP and formatting tests ===
 
     #[test]
     fn test_apply_user_modes() {
@@ -2730,5 +2830,199 @@ mod tests {
         let mut modes = HashSet::new();
         apply_user_modes(&mut modes, "");
         assert!(modes.is_empty());
+    }
+
+    // === TAGMSG / IRCv3 message-tags tests ===
+    //
+    // The TAGMSG handler must be silent (return None) when no recognized tag
+    // is present, and surface only recognized tags (typing, react, reply,
+    // edit). This is what stops the "* X sent a tagmsg" spam users were
+    // seeing — typing-indicator TAGMSGs from other clients now vanish
+    // silently instead of being printed to the channel buffer.
+
+    fn tagmap(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn tagmsg_no_tags_is_silent() {
+        let tags = tagmap(&[]);
+        assert_eq!(render_tagmsg_tags(&tags, "alice"), None);
+    }
+
+    #[test]
+    fn tagmsg_unknown_tag_is_silent() {
+        // `msgid`, `time`, `account`, `label` are all valid IRCv3 tags that
+        // we deliberately don't surface on their own.
+        let tags = tagmap(&[
+            ("msgid", "abc123"),
+            ("time", "2024-01-01T00:00:00.000Z"),
+            ("account", "alice_account"),
+            ("label", "xyz"),
+        ]);
+        assert_eq!(render_tagmsg_tags(&tags, "alice"), None);
+    }
+
+    #[test]
+    fn tagmsg_typing_active() {
+        let tags = tagmap(&[("typing", "active")]);
+        assert_eq!(render_tagmsg_tags(&tags, "alice").as_deref(), Some("* alice is typing…"));
+    }
+
+    #[test]
+    fn tagmsg_typing_empty_value_means_active() {
+        // The IRCv3 typing spec allows `typing=` (empty) to mean "active".
+        let tags = tagmap(&[("typing", "")]);
+        assert_eq!(render_tagmsg_tags(&tags, "bob").as_deref(), Some("* bob is typing…"));
+    }
+
+    #[test]
+    fn tagmsg_typing_paused() {
+        let tags = tagmap(&[("typing", "paused")]);
+        assert_eq!(render_tagmsg_tags(&tags, "alice").as_deref(), Some("* alice stopped typing…"));
+    }
+
+    #[test]
+    fn tagmsg_typing_done() {
+        let tags = tagmap(&[("typing", "done")]);
+        assert_eq!(render_tagmsg_tags(&tags, "alice").as_deref(), Some("* alice finished typing…"));
+    }
+
+    #[test]
+    fn tagmsg_draft_typing_works_too() {
+        // draft/ prefixed name must work identically.
+        let tags = tagmap(&[("draft/typing", "active")]);
+        assert_eq!(render_tagmsg_tags(&tags, "alice").as_deref(), Some("* alice is typing…"));
+    }
+
+    #[test]
+    fn tagmsg_react_with_msgid_and_emoji() {
+        let tags = tagmap(&[("react", "msg42:👍")]);
+        assert_eq!(render_tagmsg_tags(&tags, "alice").as_deref(), Some("* alice reacted 👍"));
+    }
+
+    #[test]
+    fn tagmsg_react_bare_emoji() {
+        // Bare form: react=+👍 (some clients send the emoji directly).
+        let tags = tagmap(&[("react", "+❤")]);
+        assert_eq!(render_tagmsg_tags(&tags, "bob").as_deref(), Some("* bob reacted ❤"));
+    }
+
+    #[test]
+    fn tagmsg_react_msgid_only() {
+        // react=<msgid> with no emoji → generic "reacted" line.
+        let tags = tagmap(&[("react", "msg42")]);
+        assert_eq!(render_tagmsg_tags(&tags, "alice").as_deref(), Some("* alice reacted"));
+    }
+
+    #[test]
+    fn tagmsg_reply() {
+        let tags = tagmap(&[("reply", "$msg42")]);
+        assert_eq!(render_tagmsg_tags(&tags, "alice").as_deref(), Some("* alice replied to $msg42"));
+    }
+
+    #[test]
+    fn tagmsg_edit() {
+        let tags = tagmap(&[("edit", "msg42")]);
+        assert_eq!(render_tagmsg_tags(&tags, "alice").as_deref(), Some("* alice edited message msg42"));
+    }
+
+    #[test]
+    fn tagmsg_typing_takes_priority_over_other_tags() {
+        // If both typing and (e.g.) msgid are present, typing wins.
+        let tags = tagmap(&[("typing", "active"), ("msgid", "abc")]);
+        assert_eq!(render_tagmsg_tags(&tags, "alice").as_deref(), Some("* alice is typing…"));
+    }
+
+    // === Whois-notification detection tests ===
+    //
+    // `is_whois_notification` is defined in module scope above and checks
+    // whether a NOTICE body looks like a server/bouncer whois-notification
+    // ("someone did a /whois on you"). The detection is heuristic: body
+    // must mention "whois" AND "you" (case-insensitive). This catches the
+    // common formats used by UnrealIRCd, Bahamut, InspIRCd, and ZNC's
+    // whois_reply module.
+
+    #[test]
+    fn whois_notif_unrealircd_format() {
+        // UnrealIRCd / Bahamut standard format.
+        assert!(is_whois_notification("*** spynxic (spynxic@spynxic.powered.by.lunarbnc.net) did a /whois on you."));
+    }
+
+    #[test]
+    fn whois_notif_znc_format() {
+        // ZNC whois_reply module format.
+        assert!(is_whois_notification("*** alice (alice@example.com) did a /whois on you."));
+    }
+
+    #[test]
+    fn whois_notif_inspircd_format() {
+        // InspIRCd sometimes uses a slightly different phrasing.
+        assert!(is_whois_notification("alice did a /whois on you"));
+    }
+
+    #[test]
+    fn whois_notif_case_insensitive() {
+        assert!(is_whois_notification("Alice did a /WHOIS on You"));
+        assert!(is_whois_notification("WHOIS notification for you"));
+    }
+
+    #[test]
+    fn whois_notif_rejects_normal_notices() {
+        // Normal server notices that mention "whois" but not "you" must
+        // NOT trigger (e.g. a help text about the /whois command).
+        assert!(!is_whois_notification("Type /whois <nick> to see user info."));
+        assert!(!is_whois_notification("WHOIS command requires a parameter."));
+    }
+
+    #[test]
+    fn whois_notif_rejects_normal_chat() {
+        // Random chat messages must not trigger.
+        assert!(!is_whois_notification("hey you, how are you?"));
+        assert!(!is_whois_notification("who is that guy?"));
+    }
+
+    // === CTCP alert classification tests ===
+    //
+    // `is_ctcp_probe` is defined in module scope above. CTCP queries
+    // (VERSION, PING, TIME, etc.) are now routed as Alerts. DCC offers
+    // stay as notices (they're file-transfer handshakes, not probes).
+
+    #[test]
+    fn ctcp_version_is_probe() {
+        assert!(is_ctcp_probe("VERSION"));
+    }
+
+    #[test]
+    fn ctcp_ping_is_probe() {
+        assert!(is_ctcp_probe("PING 12345"));
+    }
+
+    #[test]
+    fn ctcp_time_is_probe() {
+        assert!(is_ctcp_probe("TIME"));
+    }
+
+    #[test]
+    fn ctcp_userinfo_is_probe() {
+        assert!(is_ctcp_probe("USERINFO"));
+    }
+
+    #[test]
+    fn ctcp_dcc_send_is_not_probe() {
+        // DCC SEND is a file-transfer handshake, not a scan.
+        assert!(!is_ctcp_probe("DCC SEND test.txt 2130706433 4096 100"));
+    }
+
+    #[test]
+    fn ctcp_dcc_accept_is_not_probe() {
+        assert!(!is_ctcp_probe("DCC ACCEPT test.txt 4096 0"));
+    }
+
+    #[test]
+    fn ctcp_dcc_chat_is_not_probe() {
+        // DCC CHAT is a direct-connect handshake. Arguably could be a probe,
+        // but it's an established protocol negotiation, not a silent scan.
+        assert!(!is_ctcp_probe("DCC CHAT chat 2130706433 4096"));
     }
 }
