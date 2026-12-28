@@ -4,15 +4,15 @@ A multi-protocol terminal chat client written in Rust.
 
 ![screenshot](./nirc-rs.png)
 
-nirc-rs puts IRC, Matrix, ADC/DC++, Discord and Stoat in one keyboard-driven
+nirc-rs puts IRC, Matrix, ADC/DC++, Discord, Stoat and DCTS in one keyboard-driven
 terminal window, laid out the way naim was: a chat area, a one-line status
 bar on top, a one-line input bar below, and a window list on the right. No
 browser engine, no JavaScript runtime.
 
-**Version:** 0.11.0
+**Version:** 0.12.0
 **License:** GPL-3.0-or-later
 **Author:** Jeremy Anderson — dcos.net
-**Repository:** https://git.dcos.net/dcosnet/nirc-rs
+**Repository:** https://github.com/dcosnet/nirc-rs
 
 ---
 
@@ -20,7 +20,7 @@ browser engine, no JavaScript runtime.
 
 | Subsystem | Responsibility |
 |-----------|---------------|
-| **Protocol backends** | One module per protocol (`irc.rs`, `matrix.rs`, `adc.rs`, `discord.rs`, `stoat.rs`), each speaking its own wire format and turning traffic into the shared `ChatMessage` type. `dcc.rs` handles IRC file transfers. |
+| **Protocol backends** | One module per protocol (`irc.rs`, `matrix.rs`, `adc.rs`, `discord.rs`, `stoat.rs`, `dcts.rs`), each speaking its own wire format and turning traffic into the shared `ChatMessage` type. `dcc.rs` handles IRC file transfers. |
 | **Engine** | `Dispatcher` routes commands to the right connection and events back to the UI; `NotifyEngine` decides what deserves a bell or desktop notification; `Vault` keeps credentials encrypted at rest. |
 | **Core** | `App` owns the windows (input line, history, scroll position, unread count per window); `Command` is every slash command the client understands; `VarStore` holds variables, aliases and key bindings. |
 | **TUI** | ratatui widgets: the chat view, window list, status and input bars, F1 menu bar and the debug console. |
@@ -40,8 +40,13 @@ IRC is always present: it carries the Status window and command routing.
 | **ADC/DC++** | TCP | Hub login with a persistent client identity (CID = Tiger(PID)) and hub passwords, broadcast and private chat, user list, token-matched search results, downloads from active peers (`DRCM`/`DCTM`, then `CGET`). |
 | **Discord** | Gateway WebSocket + REST | Bot accounts: IDENTIFY with the message-content intent, RESUME after reconnects, guild and channel messages, `/me`, join by invite, leave, members, server list. Channel and guild names resolve to IDs. |
 | **Stoat** | WebSocket + REST (`api.stoat.chat`) | Bot or user session token; servers, channels and DMs as windows (`#name`, `#name@Server` when names clash); messages, edits, `/me`, join by invite, leave, members; ping keepalive, rate-limit retry and reconnect. |
+| **DCTS** | socket.io 4 over WebSocket | Self-hosted [dcts-shipping](https://github.com/hackthedev/dcts-shipping) servers: password login with the server's SHA-256 proof of work, optional account creation, stored member id and token, text channels as windows (`#name`, `#name@Category` when names clash), history and room join for `auto_join` channels, messages (HTML on the wire, plain text here), edits, `/me`, reconnect. |
 
-Protocol commands are namespaced (`/matrix …`, `/adc …`, `/discord …`, `/stoat …`).
+Protocol commands are namespaced (`/matrix …`, `/adc …`, `/discord …`, `/stoat …`, `/dcts …`).
+
+Valour is not supported: its servers accept only end-to-end encrypted
+messages in Valour's own key and envelope format, which only its .NET SDK
+implements.
 
 ---
 
@@ -259,6 +264,8 @@ desktop notification through `notify-send` (libnotify) when it is installed.
 - **ADC/DC++:** `/adc search <query>`, `users`, `broadcast <text>`, `get <sid> <path>`
 - **Discord:** `/discord join <invite>`, `leave <guild>`, `members <guild>`, `servers`
 - **Stoat:** `/stoat join <invite>`, `leave <server_id>`, `members <server_id>`, `servers`
+- **DCTS:** `/dcts channels`, `history <#channel>` (join and load the latest
+  messages), `whoami` (member id and token to store)
 - **Media:** `/url <url>`, `/video <url>`, `/image <url>` open the link in the
   desktop's browser, video player or image viewer.
 
@@ -316,7 +323,7 @@ auto_connect = ["libera"]       # server names to connect at start-up
 
 [[servers]]
 name = "libera"
-protocol = "irc"                # irc | matrix | adc | discord | stoat
+protocol = "irc"                # irc | matrix | adc | discord | stoat | dcts
 address = "irc.libera.chat:6697"
 tls = true
 auto_join = ["#rust", "#nirc"]
@@ -389,6 +396,29 @@ bot_token = "…"                 # or: session_token = "…" for a user account
 # api_base = "https://api.stoat.chat"   # another Stoat instance
 ```
 
+### DCTS
+
+```toml
+[[servers]]
+name = "dcts"
+protocol = "dcts"
+address = "https://chat.example.org"   # or host:port with tls = true/false
+nickname = "alice"                     # display name for a new account
+password = "…"
+auto_join = ["#general"]               # history + room join on connect
+[servers.extra]
+login_name = "alice"                   # default: the nickname
+# register = "true"                    # create the account if missing
+# group = "0"                          # channel group to load
+# member_id = "…"                      # from /dcts whoami: skips the
+# token = "…"                          # password login on later starts
+```
+
+DCTS servers ban an address for ten minutes after five password logins and
+do not reset that count when a login succeeds. nirc-rs logs in with the
+password once per run and reuses the id and token on reconnects; store
+`member_id` and `token` from `/dcts whoami` to skip the password entirely.
+
 ### ADC/DC++
 
 ```toml
@@ -412,10 +442,10 @@ nirc-rs builds from source with a current stable Rust toolchain (edition
 2021) and a C compiler; Matrix support links the system SQLite library.
 
 ```sh
-git clone https://git.dcos.net/dcosnet/nirc-rs.git
+git clone https://github.com/dcosnet/nirc-rs.git
 cd nirc-rs
 cargo build --release
-install -Dm755 target/release/nirc-rs ~/.local/bin/nirc-rs
+sudo install -Dm755 target/release/nirc-rs /usr/bin/nirc-rs
 ```
 
 `packaging/` holds an Arch `PKGBUILD`, an RPM spec, a `.deb` builder
@@ -449,7 +479,7 @@ cargo test
 cargo clippy --all-targets
 ```
 
-Bug reports and patches: https://git.dcos.net/dcosnet/nirc-rs
+Bug reports and patches: https://github.com/dcosnet/nirc-rs
 
 ---
 

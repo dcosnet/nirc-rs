@@ -86,6 +86,8 @@ fn sanitize_server(proto: ProtocolType, server: &str) -> String {
         ProtocolType::Discord => "discord",
         #[cfg(feature = "stoat")]
         ProtocolType::Stoat => "stoat",
+        #[cfg(feature = "dcts")]
+        ProtocolType::Dcts => "dcts",
     };
     if server.is_empty() {
         proto_str.to_owned()

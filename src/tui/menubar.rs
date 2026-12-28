@@ -338,6 +338,7 @@ fn default_menus() -> Vec<MenuBarEntry> {
             MI { label: "ADC/DC++…\t__prompt:/connect adc ".into(), action: "__prompt:/connect adc ".into(), separator: false },
             MI { label: "Discord…\t__prompt:/connect discord ".into(), action: "__prompt:/connect discord ".into(), separator: false },
             MI { label: "Stoat…\t__prompt:/connect stoat ".into(), action: "__prompt:/connect stoat ".into(), separator: false },
+            MI { label: "DCTS…\t__prompt:/connect dcts ".into(), action: "__prompt:/connect dcts ".into(), separator: false },
             MI { label: String::new(), action: String::new(), separator: true },
             MI { label: "Server List\t__server_list".into(), action: "__server_list".into(), separator: false },
             MI { label: "Disconnect All\t/disconnect".into(), action: "/disconnect".into(), separator: false },

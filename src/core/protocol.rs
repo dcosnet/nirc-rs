@@ -6,7 +6,7 @@ use std::fmt;
 /// Supported chat protocols.
 ///
 /// Each variant is conditionally compiled based on the corresponding cargo
-/// feature flag (`irc`, `adc`, `matrix`, `discord`, `stoat`). IRC is always available as the base protocol. When a
+/// feature flag (`irc`, `adc`, `matrix`, `discord`, `stoat`, `dcts`). IRC is always available as the base protocol. When a
 /// protocol is disabled at compile time, its variant is absent from this
 /// enum, and all match arms referencing it are gated out by `#[cfg]`.
 ///
@@ -29,6 +29,9 @@ pub enum ProtocolType {
     #[cfg(feature = "stoat")]
     #[serde(alias = "Stoat", alias = "stout")]
     Stoat,
+    #[cfg(feature = "dcts")]
+    #[serde(alias = "DCTS", alias = "Dcts")]
+    Dcts,
 }
 
 impl ProtocolType {
@@ -50,6 +53,8 @@ impl ProtocolType {
             ProtocolType::Discord => "Dsc",
             #[cfg(feature = "stoat")]
             ProtocolType::Stoat => "Sto",
+            #[cfg(feature = "dcts")]
+            ProtocolType::Dcts => "Dct",
         }
     }
 
@@ -65,6 +70,8 @@ impl ProtocolType {
             ProtocolType::Discord => "Discord",
             #[cfg(feature = "stoat")]
             ProtocolType::Stoat => "Stoat",
+            #[cfg(feature = "dcts")]
+            ProtocolType::Dcts => "DCTS",
         }
     }
 
@@ -80,6 +87,8 @@ impl ProtocolType {
             ProtocolType::Discord => "D",
             #[cfg(feature = "stoat")]
             ProtocolType::Stoat => "S",
+            #[cfg(feature = "dcts")]
+            ProtocolType::Dcts => "C",
         }
     }
 
@@ -96,6 +105,8 @@ impl ProtocolType {
             ProtocolType::Discord => crate::tui::foundation::NaimColor::White,
             #[cfg(feature = "stoat")]
             ProtocolType::Stoat => crate::tui::foundation::NaimColor::Yellow,
+            #[cfg(feature = "dcts")]
+            ProtocolType::Dcts => crate::tui::foundation::NaimColor::Green,
         }
     }
 }
@@ -121,6 +132,8 @@ mod tests {
         assert_eq!(ProtocolType::Discord.tag(), "Dsc");
         #[cfg(feature = "stoat")]
         assert_eq!(ProtocolType::Stoat.tag(), "Sto");
+        #[cfg(feature = "dcts")]
+        assert_eq!(ProtocolType::Dcts.tag(), "Dct");
     }
 
     #[test]
@@ -134,6 +147,8 @@ mod tests {
         assert_eq!(ProtocolType::Discord.badge(), "D");
         #[cfg(feature = "stoat")]
         assert_eq!(ProtocolType::Stoat.badge(), "S");
+        #[cfg(feature = "dcts")]
+        assert_eq!(ProtocolType::Dcts.badge(), "C");
     }
 
     #[test]
@@ -148,6 +163,8 @@ mod tests {
         assert_eq!(ProtocolType::Discord.naim_color(), NaimColor::White);
         #[cfg(feature = "stoat")]
         assert_eq!(ProtocolType::Stoat.naim_color(), NaimColor::Yellow);
+        #[cfg(feature = "dcts")]
+        assert_eq!(ProtocolType::Dcts.naim_color(), NaimColor::Green);
     }
 
     #[test]
@@ -161,5 +178,7 @@ mod tests {
         assert_eq!(format!("{}", ProtocolType::Discord), "Discord");
         #[cfg(feature = "stoat")]
         assert_eq!(format!("{}", ProtocolType::Stoat), "Stoat");
+        #[cfg(feature = "dcts")]
+        assert_eq!(format!("{}", ProtocolType::Dcts), "DCTS");
     }
 }

@@ -15,6 +15,8 @@ use crate::protocols::discord::{self, DiscordCommand, DiscordConfig};
 use crate::protocols::matrix::{self, MatrixCommand, MatrixConfig};
 #[cfg(feature = "stoat")]
 use crate::protocols::stoat::{self, StoatCommand, StoatConfig};
+#[cfg(feature = "dcts")]
+use crate::protocols::dcts::{self, DctsCommand, DctsConfig};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -34,6 +36,8 @@ pub enum ProtocolCommand {
     Discord(DiscordCommand),
     #[cfg(feature = "stoat")]
     Stoat(StoatCommand),
+    #[cfg(feature = "dcts")]
+    Dcts(DctsCommand),
 }
 
 #[derive(Debug, Clone)]
@@ -142,6 +146,8 @@ impl Dispatcher {
             ProtocolType::Discord => self.connect_discord(server).await,
             #[cfg(feature = "stoat")]
             ProtocolType::Stoat => self.connect_stoat(server).await,
+            #[cfg(feature = "dcts")]
+            ProtocolType::Dcts => self.connect_dcts(server).await,
         }
     }
 
@@ -388,6 +394,58 @@ impl Dispatcher {
         Ok(())
     }
 
+    /// Connect a DCTS server. Server entry: `address` (URL or host:port,
+    /// `tls` for wss), `nickname` (display name), `password`, `auto_join`;
+    /// extra keys `login_name` (default the nickname), `group` (default
+    /// `0`), `register` (create the account), `member_id` and `token`.
+    #[cfg(feature = "dcts")]
+    async fn connect_dcts(&mut self, server: &str) -> anyhow::Result<()> {
+        let entry = self
+            .server_entries
+            .iter()
+            .find(|e| e.name == server || e.address == server)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("no [[servers]] entry named {server}: DCTS needs a login name and password"))?;
+        let extra = |k: &str| entry.extra.get(k).cloned().filter(|v| !v.is_empty());
+        let display_name = entry.nickname.clone().unwrap_or_else(|| self.nickname.clone());
+        let login_name = extra("login_name").unwrap_or_else(|| display_name.clone());
+        let config = DctsConfig {
+            address: entry.address.clone(),
+            tls: entry.tls,
+            login_name,
+            password: entry.password.clone().filter(|p| !p.is_empty()).or_else(|| extra("password")),
+            display_name,
+            register: extra("register").is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1"),
+            group: extra("group").unwrap_or_else(|| "0".to_owned()),
+            member_id: extra("member_id"),
+            token: extra("token"),
+            auto_join: entry.auto_join.clone(),
+            tx: self.msg_tx.clone(),
+        };
+        let (proto_tx, mut proto_rx) = mpsc::channel::<ProtocolCommand>(64);
+        let (cmd_tx, cmd_rx) = mpsc::channel::<DctsCommand>(64);
+        tokio::spawn(async move {
+            while let Some(ProtocolCommand::Dcts(cmd)) = proto_rx.recv().await {
+                if cmd_tx.send(cmd).await.is_err() { break; }
+            }
+        });
+        let srv = server.to_owned();
+        let tx = self.msg_tx.clone();
+        tokio::spawn(async move {
+            match dcts::run_dcts(config, cmd_rx).await {
+                Ok(()) => info!(%srv, "DCTS disconnected"),
+                Err(e) => {
+                    error!(%srv, %e, "DCTS error");
+                    let _ = tx.send(ChatMessage::error(ProtocolType::Dcts, "Status", &e.to_string())).await;
+                }
+            }
+        });
+        self.protocol_channels.insert(ProtocolType::Dcts, proto_tx.clone());
+        self.handles.push(ProtocolHandle { protocol: ProtocolType::Dcts, cmd_tx: proto_tx });
+        let _ = self.event_tx.send(DispatcherEvent::ProtocolConnected { protocol: ProtocolType::Dcts, server: server.to_owned() }).await;
+        Ok(())
+    }
+
     #[cfg(feature = "discord")]
     async fn connect_discord(&mut self, server: &str) -> anyhow::Result<()> {
         let (proto_tx, mut proto_rx) = mpsc::channel::<ProtocolCommand>(64);
@@ -527,6 +585,8 @@ impl Dispatcher {
                     ("Dsc", ProtocolType::Discord),
                     #[cfg(feature = "stoat")]
                     ("Sto", ProtocolType::Stoat),
+                    #[cfg(feature = "dcts")]
+                    ("Dct", ProtocolType::Dcts),
                 ];
                 // Split on the first ':' to separate the protocol tag from the
                 // real target. The real target is what gets sent to the protocol
@@ -557,6 +617,8 @@ impl Dispatcher {
                     ProtocolType::Discord => ProtocolCommand::Discord(DiscordCommand::Msg { channel_id: target.clone(), body: body.clone() }),
                     #[cfg(feature = "stoat")]
                     ProtocolType::Stoat => ProtocolCommand::Stoat(StoatCommand::Msg { channel_id: target.clone(), body: body.clone() }),
+                    #[cfg(feature = "dcts")]
+                    ProtocolType::Dcts => ProtocolCommand::Dcts(DctsCommand::Msg { channel_id: target.clone(), body: body.clone() }),
                 }).await;
             }
             Command::Me { body } => {
@@ -573,6 +635,8 @@ impl Dispatcher {
                     ProtocolType::Discord => ProtocolCommand::Discord(DiscordCommand::Emote { channel_id: target.clone(), body }),
                     #[cfg(feature = "stoat")]
                     ProtocolType::Stoat => ProtocolCommand::Stoat(StoatCommand::Emote { channel_id: target.clone(), body }),
+                    #[cfg(feature = "dcts")]
+                    ProtocolType::Dcts => ProtocolCommand::Dcts(DctsCommand::Emote { channel_id: target.clone(), body }),
                     #[cfg(feature = "adc")]
                     ProtocolType::Adc => ProtocolCommand::Adc(AdcCommand::Msg { target_sid: target.clone(), body: format!("* {} {}", nickname, body) }),
                 }).await;
@@ -700,6 +764,8 @@ impl Dispatcher {
                     ProtocolType::Discord => ProtocolCommand::Discord(DiscordCommand::Msg { channel_id: target.clone(), body: msg.clone() }),
                     #[cfg(feature = "stoat")]
                     ProtocolType::Stoat => ProtocolCommand::Stoat(StoatCommand::Msg { channel_id: target.clone(), body: msg.clone() }),
+                    #[cfg(feature = "dcts")]
+                    ProtocolType::Dcts => ProtocolCommand::Dcts(DctsCommand::Msg { channel_id: target.clone(), body: msg.clone() }),
                 }).await;
             }
             Command::Echo { message } => {
@@ -977,6 +1043,18 @@ impl Dispatcher {
                 self.send_to_protocol(ProtocolType::Stoat,
                     |_| ProtocolCommand::Stoat(StoatCommand::ListServers)).await;
             }
+            #[cfg(feature = "dcts")]
+            Command::DctsChannels => {
+                self.send_to_protocol(ProtocolType::Dcts, |_| ProtocolCommand::Dcts(DctsCommand::ListChannels)).await;
+            }
+            #[cfg(feature = "dcts")]
+            Command::DctsHistory { channel } => {
+                self.send_to_protocol(ProtocolType::Dcts, |_| ProtocolCommand::Dcts(DctsCommand::History { channel })).await;
+            }
+            #[cfg(feature = "dcts")]
+            Command::DctsWhoAmI => {
+                self.send_to_protocol(ProtocolType::Dcts, |_| ProtocolCommand::Dcts(DctsCommand::WhoAmI)).await;
+            }
             // Media commands: /url, /video, /image are handled
             // entirely in main.rs's handle_user_command (they call
             // tui::media::open_external locally and never touch the
@@ -1069,6 +1147,8 @@ impl Dispatcher {
             ProtocolType::Discord => ProtocolCommand::Discord(DiscordCommand::Quit),
             #[cfg(feature = "stoat")]
             ProtocolType::Stoat => ProtocolCommand::Stoat(StoatCommand::Quit),
+            #[cfg(feature = "dcts")]
+            ProtocolType::Dcts => ProtocolCommand::Dcts(DctsCommand::Quit),
         }
     }
 

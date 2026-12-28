@@ -22,15 +22,15 @@ Get connected in under five minutes.
 ### Build from source
 
 ```sh
-git clone https://git.dcos.net/dcosnet/nirc-rs.git
+git clone https://github.com/dcosnet/nirc-rs.git
 cd nirc-rs
 cargo build --release
 ```
 
-The compiled binary is at `target/release/nirc-rs`. Copy it somewhere on your PATH:
+The compiled binary is at `target/release/nirc-rs`. Install it to `/usr/bin`:
 
 ```sh
-install -Dm755 target/release/nirc-rs ~/.local/bin/nirc-rs
+sudo install -Dm755 target/release/nirc-rs /usr/bin/nirc-rs
 ```
 
 ### Minimal builds (protocol feature flags)
@@ -54,7 +54,7 @@ cargo build --release
 ```
 
 Available features: `irc` (always available), `adc`, `matrix`, `discord`,
-`stoat`. Disabling a protocol removes its module,
+`stoat`, `dcts`. Disabling a protocol removes its module,
 enum variant, command paths, and dependencies (e.g. `matrix-sdk` is only
 pulled in when the `matrix` feature is enabled).
 
@@ -331,7 +331,7 @@ fail2ban_log = "/var/log/fail2ban.log"
 auth_log = "/var/log/auth.log"
 syslog_log = "/var/log/syslog"
 caddy_log = "/var/log/caddy/access.log"
-forgejo_log = "/var/lib/forgejo/log/forgejo.log"
+git_server_log = "/var/lib/gitea/log/gitea.log"
 nginx_log = "/var/log/nginx/error.log"
 apache_log = "/var/log/apache2/error.log"
 varnish_log = "/var/log/varnish/varnishlog.log"
@@ -377,7 +377,7 @@ them even if you're not looking at the VPS tab.
 | auth.log | sshd `Failed password`, `Accepted publickey`, `Invalid user` |
 | syslog | portsentry `attackalert`, kernel `nftables: drop:`, `iptables DROP` |
 | Caddy log | HTTP 5xx, 429 rate limits, TLS handshake errors, handler panics |
-| Forgejo log | `[E]`/`[F]` errors, panics, database errors, webhook failures, failed logins |
+| Git server log (Gitea format) | `[E]`/`[F]` errors, panics, database errors, webhook failures, failed logins |
 | nginx error log | `[emerg]`/`[crit]`/`[alert]`, SSL handshake failures, upstream timeouts |
 | Apache error log | `[emerg]`/`[crit]`/`[alert]`, SSL errors, mod_security denials |
 | Varnish log | Backend `sick` transitions, 5xx responses, fetch errors |
@@ -400,4 +400,4 @@ Inside nirc-rs, type:
 This lists all available slash-commands. Press `F1` to open the menu bar.
 The full reference is in [README.md](README.md) and `man nirc`.
 
-For bug reports or contributions: https://git.dcos.net/dcosnet/nirc-rs
+For bug reports or contributions: https://github.com/dcosnet/nirc-rs

@@ -4,6 +4,32 @@ This file summarizes the patch batches applied to nirc-rs, newest first.
 
 ---
 
+## 0.12.0 — DCTS
+
+**Date:** 2026-12-25
+
+- **DCTS client** for self-hosted dcts-shipping servers (`dcts` feature,
+  on by default). socket.io 4 over WebSocket with the server's ping
+  timing; password login (`userLogin`), account creation with
+  `register = "true"`, SHA-256 proof of work when the server asks
+  (difficulty capped at 7), channel tree as windows, history and room
+  join for `auto_join` channels and `/dcts history`, messages and `/me`
+  (HTML escaped out, converted to text in), edit notices, server errors
+  and slow-mode waits shown, reconnect with backoff. The member id and
+  token are reused across reconnects and can be stored as `member_id` /
+  `token` (`/dcts whoami`), because the server bans an address after five
+  password logins.
+- The git server log watcher reads any Gitea-format log; its setting is
+  `git_server_log` and its events use the `git-server` category.
+- Install instructions put the binary in `/usr/bin`; repository links
+  point at github.com/dcosnet/nirc-rs.
+- Tested against a stand-in server on socket.io 4.8.4 (the version DCTS
+  uses): login, account creation, proof of work, history, send and the
+  HTML round trip. `cargo test dcts::tests::live_server -- --ignored`
+  runs the same check against a real server (`NIRC_DCTS_TEST_*`).
+- **Valour not added:** it accepts only end-to-end encrypted messages in
+  its own key-log and envelope format (see README).
+
 ## 0.11.0 — Stoat, IRC DCC, Working ADC
 
 **Date:** 2026-12-25

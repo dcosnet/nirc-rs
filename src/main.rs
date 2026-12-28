@@ -1847,6 +1847,12 @@ async fn handle_user_command(
                 "  /stoat members <server_id> List server members\n",
                 "  /stoat servers             List joined servers\n",
                 "\n",
+                "DCTS:\n",
+                "  /connect dcts <name>       Connect (login_name + password, or member_id + token)\n",
+                "  /dcts channels             List text channels\n",
+                "  /dcts history <#channel>   Join a channel and load its latest messages\n",
+                "  /dcts whoami               Show the member id and token to store\n",
+                "\n",
                 "ADC/DC++:\n",
                 "  /connect adc <name>       Connect (port 411)\n",
                 "  /adc search <query>      Search hub for files\n",
@@ -1870,6 +1876,10 @@ async fn handle_user_command(
         }
         #[cfg(feature = "stoat")]
         Command::StoatJoin { .. } | Command::StoatLeave { .. } | Command::StoatMembers { .. } | Command::StoatServers => {
+            let _ = dispatcher_cmd_tx.send(cmd.clone()).await;
+        }
+        #[cfg(feature = "dcts")]
+        Command::DctsChannels | Command::DctsHistory { .. } | Command::DctsWhoAmI => {
             let _ = dispatcher_cmd_tx.send(cmd.clone()).await;
         }
         Command::PluginList => {

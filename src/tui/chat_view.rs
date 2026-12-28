@@ -179,6 +179,8 @@ impl<'a> ChatView<'a> {
                 ProtocolType::Discord => Color::Gray,
                 #[cfg(feature = "stoat")]
                 ProtocolType::Stoat => Color::Yellow,
+                #[cfg(feature = "dcts")]
+                ProtocolType::Dcts => Color::Green,
             };
             (ts_str, ratatui::style::Style::default().fg(dim_color))
         } else {

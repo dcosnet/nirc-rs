@@ -8,7 +8,7 @@
 //!
 //! Each entry is prefixed with a 1-character protocol badge followed by a
 //! space, colored by protocol (IRC=Cyan I, Matrix=Magenta M, ADC=Blue A,
-//! Discord=White D, Stoat=Yellow S).
+//! Discord=White D, Stoat=Yellow S, DCTS=Green C).
 //! This makes it visually obvious which protocol a tab belongs to when
 //! multiple protocols are connected simultaneously.
 //!

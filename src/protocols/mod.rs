@@ -14,6 +14,8 @@ pub mod dcc;
 pub mod matrix;
 #[cfg(feature = "stoat")]
 pub mod stoat;
+#[cfg(feature = "dcts")]
+pub mod dcts;
 
 // Re-exports gated by feature flags. The `#[allow(unused_imports)]` is
 // kept because individual features may not use all re-exported types.
@@ -33,3 +35,6 @@ pub use matrix::{MatrixCommand, MatrixConfig, run_matrix};
 #[cfg(feature = "stoat")]
 #[allow(unused_imports)]
 pub use stoat::{StoatCommand, StoatConfig, run_stoat};
+#[cfg(feature = "dcts")]
+#[allow(unused_imports)]
+pub use dcts::{DctsCommand, DctsConfig, run_dcts};

@@ -102,6 +102,8 @@ fn protocol_from_tag(tag: &str) -> Option<ProtocolType> {
         "Dsc" => Some(ProtocolType::Discord),
         #[cfg(feature = "stoat")]
         "Sto" => Some(ProtocolType::Stoat),
+        #[cfg(feature = "dcts")]
+        "Dct" => Some(ProtocolType::Dcts),
         // Unknown tags (protocols this build lacks) load into the Status tab.
         _ => None,
     }

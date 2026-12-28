@@ -1,6 +1,6 @@
 # Maintainer: Jeremy Anderson <noreply@dcos.net>
 pkgname=nirc-rs
-pkgver=0.11.0
+pkgver=0.12.0
 pkgrel=1
 pkgdesc="multi-protocol terminal chat client (IRC, Matrix, ADC/DC++, Discord, Stoat)"
 arch=('x86_64' 'aarch64')

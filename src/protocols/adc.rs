@@ -13,7 +13,7 @@
 //! rate limit, and peer address checks (no private, loopback or reserved
 //! addresses) so a hostile hub cannot point a download at an internal host.
 //!
-//! Wire protocol reference: <https://adc.sourceforge.net/ADC.html>
+//! Wire protocol reference: the ADC 1.0 protocol specification (ADC.html).
 
 use crate::core::message::{ChatMessage, MessageKind};
 use crate::core::protocol::ProtocolType;

@@ -218,6 +218,14 @@ pub enum Command {
     #[cfg(feature = "stoat")]
     StoatServers,
 
+    // ─── DCTS commands (self-hosted dcts-shipping servers) ─────
+    #[cfg(feature = "dcts")]
+    DctsChannels,
+    #[cfg(feature = "dcts")]
+    DctsHistory { channel: String },
+    #[cfg(feature = "dcts")]
+    DctsWhoAmI,
+
     // ─── N-3.1: Plugin management commands ────────────────────────────
     /// `/plugins` — list loaded plugins.
     PluginList,
@@ -596,6 +604,17 @@ pub fn parse_command(input: &str) -> Option<Command> {
             }
         }
 
+        #[cfg(feature = "dcts")]
+        "dcts" => {
+            let sub = args.first().map(|s| s.to_lowercase());
+            match sub.as_deref() {
+                Some("channels") | Some("list") => Some(Command::DctsChannels),
+                Some("history") | Some("join") => Some(Command::DctsHistory { channel: args.get(1)?.clone() }),
+                Some("whoami") => Some(Command::DctsWhoAmI),
+                _ => None,
+            }
+        }
+
         // See NOTICES.md for the rationale.
 
         // ─── N-3.1: Plugin management commands ────────────────────────
@@ -668,6 +687,8 @@ impl FromStr for ProtocolType {
             "discord" => Ok(ProtocolType::Discord),
             #[cfg(feature = "stoat")]
             "stoat" | "stout" => Ok(ProtocolType::Stoat),
+            #[cfg(feature = "dcts")]
+            "dcts" => Ok(ProtocolType::Dcts),
             other => Err(format!("unknown protocol: {other}")),
         }
     }

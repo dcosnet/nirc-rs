@@ -103,11 +103,11 @@ pub struct SecurityConfig {
     /// Empty = don't watch.
     #[serde(default)]
     pub caddy_log: String,
-    /// Path to Forgejo's log file (typically
-    /// `/var/lib/forgejo/log/forgejo.log` or
-    /// `/etc/forgejo/forgejo.log`). Empty = don't watch.
+    /// Path to a Gitea-format git server log (Gitea and the servers that
+    /// share its log format), typically `/var/lib/gitea/log/gitea.log`.
+    /// Empty = don't watch.
     #[serde(default)]
-    pub forgejo_log: String,
+    pub git_server_log: String,
     /// Path to nginx access/error log. Typically
     /// `/var/log/nginx/error.log` for errors and
     /// `/var/log/nginx/access.log` for access logs. We watch the error
@@ -178,7 +178,7 @@ impl Default for SecurityConfig {
             auth_log: String::new(),
             syslog_log: String::new(),
             caddy_log: String::new(),
-            forgejo_log: String::new(),
+            git_server_log: String::new(),
             nginx_log: String::new(),
             apache_log: String::new(),
             varnish_log: String::new(),

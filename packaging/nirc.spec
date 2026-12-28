@@ -1,5 +1,5 @@
 Name:           nirc-rs
-Version:        0.11.0
+Version:        0.12.0
 Release:        1%{?dist}
 Summary:        multi-protocol terminal chat client
 
@@ -37,6 +37,8 @@ cargo test --release
 %{_mandir}/man1/nirc.1*
 
 %changelog
+* Fri Dec 25 2026 Jeremy Anderson <noreply@dcos.net> - 0.12.0-1
+- DCTS client (socket.io, proof of work, channels, history)
 * Fri Dec 25 2026 Jeremy Anderson <noreply@dcos.net> - 0.11.0-1
 - Stoat client; IRC DCC file transfers; ADC downloads and hub passwords
 - Spacebar and Nerimity removed

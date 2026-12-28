@@ -171,7 +171,7 @@ fn display_sender(user_id: &str, is_direct: bool) -> String {
     user_id.to_owned()
 }
 
-/// Get the display name for a room: canonical alias > name > room ID.
+/// Get the display name for a room: main alias > name > room ID.
 fn room_display_name(room: &Room) -> String {
     if let Some(alias) = room.canonical_alias() {
         return alias.to_string();

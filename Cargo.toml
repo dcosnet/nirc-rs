@@ -1,6 +1,6 @@
 [package]
 name = "nirc-rs"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 description = "multi-protocol terminal chat client"
 license = "GPL-3.0-or-later"
@@ -35,12 +35,13 @@ categories = ["command-line-utilities", "network-programming", "cryptography"]
 # IRC is the "base" protocol and is always available — it's the fallback
 # for command routing and the protocol used for the Status tab.
 [features]
-default = ["irc", "adc", "matrix", "discord", "stoat"]
+default = ["irc", "adc", "matrix", "discord", "stoat", "dcts"]
 irc = []
 adc = ["dep:tiger"]
 matrix = ["dep:matrix-sdk", "dep:futures"]
 discord = ["dep:tokio-tungstenite", "dep:futures", "dep:reqwest"]
 stoat = ["dep:tokio-tungstenite", "dep:futures", "dep:reqwest"]
+dcts = ["dep:tokio-tungstenite", "dep:futures"]
 
 [dependencies]
 tokio = { version = "1", features = ["full", "sync", "rt-multi-thread"] }
@@ -73,7 +74,8 @@ tiger = { version = "0.2", optional = true }
 libloading = "0.8"
 # Matrix client with megolm E2EE ("matrix" feature).
 matrix-sdk = { version = "0.18", default-features = false, features = ["e2e-encryption", "sqlite", "socks", "sso-login"], optional = true }
-# WebSocket gateways for the "discord" and "stoat" features.
+# WebSocket gateways for the "discord" and "stoat" features, and the
+# socket.io transport of the "dcts" feature.
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"], optional = true }
 
 [dev-dependencies]

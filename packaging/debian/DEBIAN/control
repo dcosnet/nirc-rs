@@ -1,5 +1,5 @@
 Package: nirc-rs
-Version: 0.11.0
+Version: 0.12.0
 Section: net
 Priority: optional
 Maintainer: Jeremy Anderson <noreply@dcos.net>

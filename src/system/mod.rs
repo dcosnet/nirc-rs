@@ -108,7 +108,7 @@ pub struct WatcherConfig {
     pub auth_log: PathBuf,
     pub syslog_log: PathBuf,
     pub caddy_log: PathBuf,
-    pub forgejo_log: PathBuf,
+    pub git_server_log: PathBuf,
     pub nginx_log: PathBuf,
     pub apache_log: PathBuf,
     pub varnish_log: PathBuf,
@@ -132,7 +132,7 @@ impl WatcherConfig {
             auth_log: path_or_empty(&cfg.auth_log),
             syslog_log: path_or_empty(&cfg.syslog_log),
             caddy_log: path_or_empty(&cfg.caddy_log),
-            forgejo_log: path_or_empty(&cfg.forgejo_log),
+            git_server_log: path_or_empty(&cfg.git_server_log),
             nginx_log: path_or_empty(&cfg.nginx_log),
             apache_log: path_or_empty(&cfg.apache_log),
             varnish_log: path_or_empty(&cfg.varnish_log),
@@ -257,15 +257,15 @@ pub fn spawn(config: WatcherConfig, alert_tx: mpsc::Sender<ChatMessage>) {
         info!(path = %config.caddy_log.display(), "Watching Caddy log");
     }
 
-    if !config.forgejo_log.as_os_str().is_empty() {
+    if !config.git_server_log.as_os_str().is_empty() {
         let cfg = config.clone();
         let tx = alert_tx.clone();
         let corr = correlation.clone();
         tokio::spawn(async move {
-            tail_log(&cfg.forgejo_log, cfg.poll_interval, cfg.min_level, tx, corr, parse_forgejo_line, "forgejo").await;
+            tail_log(&cfg.git_server_log, cfg.poll_interval, cfg.min_level, tx, corr, parse_git_server_line, "git-server").await;
         });
         any_spawned = true;
-        info!(path = %config.forgejo_log.display(), "Watching Forgejo log");
+        info!(path = %config.git_server_log.display(), "Watching git server log");
     }
 
     if !config.nginx_log.as_os_str().is_empty() {
@@ -859,8 +859,8 @@ fn parse_caddy_text(line: &str) -> Option<SecurityEvent> {
     None
 }
 
-/// Parse a Forgejo log line. Forgejo (and Gitea, which it's forked from)
-/// logs in a structured format:
+/// Parse a git server log line in the Gitea log format (used by Gitea and
+/// the servers that share its format):
 /// ```text
 /// 2024/08/12 02:15:33 ...6230a9abe... [I] router: completed GET /user/login 200 1.234ms
 /// 2024/08/12 02:15:33 ...6230a9abe... [W] mailer: ...
@@ -879,26 +879,26 @@ fn parse_caddy_text(line: &str) -> Option<SecurityEvent> {
 ///
 /// We deliberately ignore `[I]` info and most `[W]` warnings — those are
 /// normal operation (repo creation, user activity, etc.).
-fn parse_forgejo_line(line: &str) -> Option<SecurityEvent> {
+fn parse_git_server_line(line: &str) -> Option<SecurityEvent> {
     // Quick filter: only process lines with [E] or [F] markers.
     // This skips the vast majority of log lines (info/warn) cheaply.
     let has_error = line.contains("[E]") || line.contains("[F]");
     if !has_error {
-        // Special case: failed login is a [W] line in Forgejo, but we want it.
+        // Special case: failed login is a [W] line in this format, but we want it.
         if line.contains("[W]") && line.contains("Failed login") {
-            let ip = extract_forgejo_ip(line);
-            let user = extract_forgejo_login_user(line).unwrap_or_else(|| "?".to_string());
+            let ip = extract_git_server_ip(line);
+            let user = extract_git_server_login_user(line).unwrap_or_else(|| "?".to_string());
             return Some(SecurityEvent {
                 severity: Severity::Warning,
                 source_ip: ip,
                 message: format!("Failed login user={}", user),
-                category: "forgejo",
+                category: "git-server",
             });
         }
         return None;
     }
 
-    let ip = extract_forgejo_ip(line);
+    let ip = extract_git_server_ip(line);
 
     // Panic — always critical.
     if line.contains("panic") {
@@ -906,17 +906,17 @@ fn parse_forgejo_line(line: &str) -> Option<SecurityEvent> {
             severity: Severity::Critical,
             source_ip: ip,
             message: "Panic".to_string(),
-            category: "forgejo",
+            category: "git-server",
         });
     }
 
-    // Database error — critical (Forgejo can't function without DB).
+    // Database error — critical (the git server can't function without DB).
     if line.contains("database") || line.contains("db:") || line.contains("sql:") {
         return Some(SecurityEvent {
             severity: Severity::Critical,
             source_ip: ip,
             message: "Database error".to_string(),
-            category: "forgejo",
+            category: "git-server",
         });
     }
 
@@ -926,18 +926,18 @@ fn parse_forgejo_line(line: &str) -> Option<SecurityEvent> {
             severity: Severity::Warning,
             source_ip: ip,
             message: "Webhook delivery failed".to_string(),
-            category: "forgejo",
+            category: "git-server",
         });
     }
 
     // Login error on POST /user/login — failed auth attempt.
     if line.contains("/user/login") && (line.contains(" 500 ") || line.contains("error")) {
-        let user = extract_forgejo_login_user(line).unwrap_or_else(|| "?".to_string());
+        let user = extract_git_server_login_user(line).unwrap_or_else(|| "?".to_string());
         return Some(SecurityEvent {
             severity: Severity::Warning,
             source_ip: ip,
             message: format!("Login error user={}", user),
-            category: "forgejo",
+            category: "git-server",
         });
     }
 
@@ -952,13 +952,13 @@ fn parse_forgejo_line(line: &str) -> Option<SecurityEvent> {
         severity: Severity::Warning,
         source_ip: ip,
         message: msg_snippet,
-        category: "forgejo",
+        category: "git-server",
     })
 }
 
-/// Extract an IP address from a Forgejo log line. Forgejo logs the
+/// Extract an IP address from a git server log line. The server logs the
 /// remote address in the format `from <ip>` or `<ip>:<port>`.
-fn extract_forgejo_ip(line: &str) -> Option<String> {
+fn extract_git_server_ip(line: &str) -> Option<String> {
     // Try "from <ip>" pattern first.
     if let Some(ip) = extract_ip_simple(line) {
         return Some(ip);
@@ -975,9 +975,9 @@ fn extract_forgejo_ip(line: &str) -> Option<String> {
     None
 }
 
-/// Extract the username from a Forgejo login log line.
-fn extract_forgejo_login_user(line: &str) -> Option<String> {
-    // Forgejo formats: "Failed login attempt for <user> from <ip>"
+/// Extract the username from a git server login log line.
+fn extract_git_server_login_user(line: &str) -> Option<String> {
+    // Log formats: "Failed login attempt for <user> from <ip>"
     //                  "user=<user>"
     if let Some(rest) = line.split("for ").nth(1) {
         return Some(rest.split_whitespace().next()?.trim_end_matches(':').to_string());
@@ -1968,68 +1968,68 @@ mod tests {
         assert!(parse_caddy_line(line).is_none());
     }
 
-    // === Forgejo parsing ===
+    // === Git server log parsing ===
 
     #[test]
-    fn parse_forgejo_error_panic() {
+    fn parse_git_server_error_panic() {
         let line = "2024/08/12 02:15:33 ...6230a9abe... [E] context: panic: runtime error";
-        let event = parse_forgejo_line(line).expect("should parse panic");
-        assert_eq!(event.category, "forgejo");
+        let event = parse_git_server_line(line).expect("should parse panic");
+        assert_eq!(event.category, "git-server");
         assert_eq!(event.severity, Severity::Critical);
         assert!(event.message.contains("Panic"));
     }
 
     #[test]
-    fn parse_forgejo_database_error() {
+    fn parse_git_server_database_error() {
         let line = "2024/08/12 02:15:33 ...6230a9abe... [E] database: connection refused";
-        let event = parse_forgejo_line(line).expect("should parse DB error");
+        let event = parse_git_server_line(line).expect("should parse DB error");
         assert_eq!(event.severity, Severity::Critical);
         assert!(event.message.contains("Database"));
     }
 
     #[test]
-    fn parse_forgejo_webhook_failure() {
+    fn parse_git_server_webhook_failure() {
         let line = "2024/08/12 02:15:33 ...6230a9abe... [E] webhook: delivery failed for hook 123";
-        let event = parse_forgejo_line(line).expect("should parse webhook failure");
+        let event = parse_git_server_line(line).expect("should parse webhook failure");
         assert_eq!(event.severity, Severity::Warning);
         assert!(event.message.contains("Webhook"));
     }
 
     #[test]
-    fn parse_forgejo_login_error() {
+    fn parse_git_server_login_error() {
         let line = "2024/08/12 02:15:33 ...6230a9abe... [E] router: completed POST /user/login 500 1.234ms";
-        let event = parse_forgejo_line(line).expect("should parse login error");
+        let event = parse_git_server_line(line).expect("should parse login error");
         assert_eq!(event.severity, Severity::Warning);
         assert!(event.message.contains("Login error"));
     }
 
     #[test]
-    fn parse_forgejo_failed_login_warning() {
+    fn parse_git_server_failed_login_warning() {
         // [W] level failed login — we want this even though it's not [E].
         let line = "2024/08/12 02:15:33 ...6230a9abe... [W] Failed login attempt for admin from 1.2.3.4";
-        let event = parse_forgejo_line(line).expect("should parse failed login");
+        let event = parse_git_server_line(line).expect("should parse failed login");
         assert_eq!(event.severity, Severity::Warning);
         assert_eq!(event.source_ip.as_deref(), Some("1.2.3.4"));
         assert!(event.message.contains("admin"));
     }
 
     #[test]
-    fn parse_forgejo_ignores_info() {
+    fn parse_git_server_ignores_info() {
         let line = "2024/08/12 02:15:33 ...6230a9abe... [I] router: completed GET /user/login 200 1.234ms";
-        assert!(parse_forgejo_line(line).is_none());
+        assert!(parse_git_server_line(line).is_none());
     }
 
     #[test]
-    fn parse_forgejo_ignores_normal_warning() {
+    fn parse_git_server_ignores_normal_warning() {
         // Not all [W] lines are security-relevant.
         let line = "2024/08/12 02:15:33 ...6230a9abe... [W] mailer: queue delay";
-        assert!(parse_forgejo_line(line).is_none());
+        assert!(parse_git_server_line(line).is_none());
     }
 
     #[test]
-    fn parse_forgejo_generic_error() {
+    fn parse_git_server_generic_error() {
         let line = "2024/08/12 02:15:33 ...6230a9abe... [E] some subsystem: something went wrong";
-        let event = parse_forgejo_line(line).expect("should parse generic error");
+        let event = parse_git_server_line(line).expect("should parse generic error");
         assert_eq!(event.severity, Severity::Warning);
         assert!(event.message.contains("subsystem") || event.message.contains("something"));
     }

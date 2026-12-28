@@ -1,12 +1,26 @@
-# nirc-rs 0.11.0 — five chat networks, one naim-style terminal
+# nirc-rs 0.12.0 — six chat networks, one naim-style terminal
 
 *Jeremy Anderson · dcos.net · GPL-3.0-or-later*
 
 naim had the right idea about chat in a terminal: one status line on top,
 one input line at the bottom, a window list down the side, and keys that
 never make you reach for a mouse. nirc-rs keeps that layout and puts
-today's networks behind it — IRC, Matrix, ADC/DC++, Discord and Stoat —
+today's networks behind it — IRC, Matrix, ADC/DC++, Discord, Stoat and DCTS —
 in a single Rust binary with no browser engine and no JavaScript runtime.
+
+## 0.12.0: DCTS
+
+DCTS is a self-hosted chat server you run yourself. nirc-rs now speaks
+its socket.io protocol: it logs in with your password, solves the
+server's proof-of-work challenge, can create the account on first
+connect, lists the text channels as windows and loads history for the
+ones you auto-join. The server bans an address after five password
+logins, so nirc-rs logs in once and keeps the session token for
+reconnects; `/dcts whoami` shows it so you can store it.
+
+Valour was on the list too, but its servers only accept end-to-end
+encrypted messages in Valour's own format, which only its .NET SDK
+speaks today. It stays out until that changes.
 
 ## What 0.11.0 is about
 
@@ -41,7 +55,7 @@ do what they say. `Ctrl-U` clears the line, AltGr types its character, and
 ## Getting it
 
 ```sh
-git clone https://git.dcos.net/dcosnet/nirc-rs.git
+git clone https://github.com/dcosnet/nirc-rs.git
 cd nirc-rs
 cargo build --release
 ./target/release/nirc-rs
