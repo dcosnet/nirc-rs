@@ -270,7 +270,7 @@ pub fn parse_command(input: &str) -> Option<Command> {
         }),
 
         // Channel operations
-        "join" | "j" => Some(Command::Join { channel: args.first()?.clone() }),
+        "join" | "j" => { args.first()?; Some(Command::Join { channel: args.join(" ") }) },
         "part" | "endwin" => Some(Command::Close { target: args.first().cloned() }),
         "names" | "buddylist" => Some(Command::Names { channel: args.first().cloned() }),
         "topic" => Some(Command::Topic { channel: args.first().cloned(), topic: args.get(1).cloned() }),
@@ -700,6 +700,7 @@ mod tests {
 
     // === Existing tests (kept as-is) ===
     #[test] fn parse_connect() { assert_eq!(parse_command("/connect irc irc.libera.chat").unwrap(), Command::Connect { protocol: ProtocolType::Irc, server: "irc.libera.chat".to_owned() }); }
+    #[test] fn parse_join_with_key() { assert_eq!(parse_command("/join #nirc secret").unwrap(), Command::Join { channel: "#nirc secret".to_owned() }); }
     #[test] fn parse_join() { assert_eq!(parse_command("/join #nirc").unwrap(), Command::Join { channel: "#nirc".to_owned() }); }
     #[test] fn parse_msg_quoted() { assert_eq!(parse_command(r##"/msg "#channel" hello world"##).unwrap(), Command::Msg { target: "#channel".to_owned(), body: "hello world".to_owned() }); }
     #[test] fn parse_me() { assert_eq!(parse_command("/me dances").unwrap(), Command::Me { body: "dances".to_owned() }); }

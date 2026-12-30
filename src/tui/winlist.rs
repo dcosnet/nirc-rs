@@ -69,7 +69,7 @@ impl<'a> WinlistEntry<'a> {
             id: &tab.id,
             title: &tab.title,
             protocol: tab.protocol,
-            unread: tab.unread_count(),
+            unread: tab.waiting_count(),
             highlights: tab.highlight_count(),
         }
     }

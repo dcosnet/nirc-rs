@@ -39,7 +39,10 @@ pub fn save_tab(tab_id: &str, messages: &[ChatMessage], max_scrollback: usize) {
     }
     ensure_dir();
     let path = history_path(tab_id);
-    match fs::File::create(&path) {
+    // Written beside the old file and then swapped in, so that a crash or a
+    // full disk never costs the history that was there.
+    let tmp = path.with_extension("tmp");
+    match fs::File::create(&tmp) {
         Ok(file) => {
             let mut w = BufWriter::new(file);
             let _ = writeln!(w, "# tab_id: {}", tab_id);
@@ -49,7 +52,11 @@ pub fn save_tab(tab_id: &str, messages: &[ChatMessage], max_scrollback: usize) {
                     Err(e) => { warn!(%e, tab_id, "Failed to serialise message for history"); }
                 }
             }
-            let _ = w.flush();
+            if let Err(e) = w.flush().and_then(|()| fs::rename(&tmp, &path)) {
+                warn!(%e, path = %path.display(), "Failed to write history file");
+                let _ = fs::remove_file(&tmp);
+                return;
+            }
             debug!(path = %path.display(), count = to_save.len(), "Saved scrollback");
         }
         Err(e) => { warn!(%e, path = %path.display(), "Failed to create history file"); }
@@ -83,10 +90,16 @@ pub fn load_tab(path: &std::path::Path, max_scrollback: usize) -> Option<(String
     Some((tab_id, messages))
 }
 
-pub fn save_all(app: &crate::core::app::App, max_scrollback: usize) {
+/// Newest message saved per window, so that quiet windows are not rewritten.
+pub type Saved = std::collections::HashMap<String, String>;
+
+pub fn save_all(app: &crate::core::app::App, max_scrollback: usize, saved: &mut Saved) {
     for i in 0..app.tab_count() {
         if let Some(tab) = app.tab_at(i) {
+            let Some(last) = tab.messages().last() else { continue };
+            if saved.get(&tab.id) == Some(&last.id) { continue; }
             save_tab(&tab.id, tab.messages(), max_scrollback);
+            saved.insert(tab.id.clone(), last.id.clone());
         }
     }
 }

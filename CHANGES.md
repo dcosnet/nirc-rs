@@ -4,6 +4,53 @@ This file summarizes the patch batches applied to nirc-rs, newest first.
 
 ---
 
+## 0.14.0 — One Status window, active windows first
+
+**Date:** 2026-12-30
+
+Windows:
+
+- `Ctrl-N` goes to the window with the newest unseen message, then to the
+  ones with the most messages waiting, then through all windows in order.
+  `Ctrl-A` and `/jump` without a name do the same.
+- One `Status` window holds all server messages, errors and command output.
+  Private messages open a window per person; they shared one named after
+  your own nickname, where a reply went to yourself.
+- Quits and nickname changes show in the channels the person is in.
+- `Tab` completes nicknames, channels and commands. `Shift-Tab` works.
+- Times are shown and logged in local time.
+- The status bar counts active windows, not the lines of the current one.
+- Highlights match whole names, also names with `-`, `[` and the like.
+- `Ctrl-V` hides join, part and quit notices; it had no effect.
+- Closing a window keeps `Ctrl-B` and scroll positions right.
+- Text typed in Status is refused instead of being sent to "Status".
+
+Connections:
+
+- After a reconnect, all joined channels are joined again, with their keys.
+- A taken nickname no longer stops the connection: another one is used until
+  yours is free. A refused `/nick` leaves the name as it was.
+- What cannot be sent is reported; it looked as if it had been sent.
+- Long messages are split instead of being cut off by the server.
+- Connecting gives up after 30 seconds and tries again. `/disconnect` works
+  while waiting. Failures are shown, not only logged.
+- `/join #channel key` works. `realname` and a server's own `nickname` are
+  used for IRC. `/quit` says goodbye to the server.
+
+Stability:
+
+- Messages keep arriving while keys are pressed. Pasted lines stay one
+  message each and are sent on Enter.
+- After a crash the terminal is usable, and the saved history is intact.
+- History is written only for windows that changed.
+
+Building:
+
+- `./build.sh --irc`, `--matrix`, `--discord`, `--adc`, `--stoat`, `--dcts`
+  choose the clients to build in. The tests run for every choice.
+
+---
+
 ## 0.13.0 — Colours and ANSI art
 
 **Date:** 2026-12-30

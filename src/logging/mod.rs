@@ -217,7 +217,7 @@ impl ChannelLogger {
 
 /// Format a `ChatMessage` as a single naim-style log line (ending with `\n`).
 fn format_message_line(msg: &ChatMessage) -> String {
-    let ts = msg.timestamp.format("%H:%M:%S");
+    let ts = msg.timestamp.with_timezone(&chrono::Local).format("%H:%M:%S");
     let prefix = match &msg.kind {
         MessageKind::Text => {
             // Channel / multi-user window: <nick>. Query window: *nick*.
@@ -297,9 +297,10 @@ mod tests {
             source: source.to_owned(),
             sender: sender.to_owned(),
             body: body.to_owned(),
-            timestamp: chrono::Utc
+            timestamp: chrono::Local
                 .with_ymd_and_hms(2026, 7, 18, 12, 34, 56)
-                .unwrap(),
+                .unwrap()
+                .to_utc(),
             is_own: false,
             remote_ts: false,
         }
@@ -316,6 +317,7 @@ mod tests {
         assert_eq!(sanitize_window("a*?b<c>d|e"), "a__b_c_d_e");
     }
 
+    #[cfg(all(feature = "adc", feature = "discord", feature = "matrix"))]
     #[test]
     fn sanitize_server_includes_protocol() {
         assert_eq!(

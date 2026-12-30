@@ -350,7 +350,7 @@ async fn rest_list_members(
         .map(|g| g.name.as_str())
         .unwrap_or(guild_id);
     if resp.is_empty() {
-        let _ = tx.send(ChatMessage::notice(ProtocolType::Discord, guild_name, "No members found.")).await;
+        let _ = tx.send(ChatMessage::notice(ProtocolType::Discord, "Status", &format!("{guild_name}: no members found."))).await;
     } else {
         let mut lines = Vec::new();
         for m in &resp {
@@ -361,7 +361,7 @@ async fn rest_list_members(
             }
         }
         let body = format!("Members of {} ({}):\n{}", guild_name, resp.len(), lines.join("\n"));
-        let _ = tx.send(ChatMessage::notice(ProtocolType::Discord, guild_name, &body)).await;
+        let _ = tx.send(ChatMessage::notice(ProtocolType::Discord, "Status", &body)).await;
     }
     Ok(())
 }
@@ -443,8 +443,8 @@ async fn handle_dispatch(
             }
             info!(%guild_name, channel_count, "Guild available");
             let _ = tx.send(ChatMessage::notice(
-                ProtocolType::Discord, &guild_name,
-                &format!("Guild available ({} channels)", channel_count),
+                ProtocolType::Discord, "Status",
+                &format!("{guild_name}: guild available ({} channels)", channel_count),
             )).await;
         }
 

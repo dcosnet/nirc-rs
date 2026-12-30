@@ -186,16 +186,9 @@ impl NotifyEngine {
 
     /// Check if a message contains a highlight word.
     fn is_highlight(&self, msg: &ChatMessage) -> bool {
-        let body_lower = crate::core::format::strip(&msg.body).to_lowercase();
-        self.highlight_words.iter().any(|w| {
-            // Match whole words only.
-            for segment in body_lower.split(|c: char| !c.is_alphanumeric() && c != '_') {
-                if segment == w {
-                    return true;
-                }
-            }
-            false
-        })
+        // The client's own notices, such as a channel's user list.
+        if msg.sender.is_empty() { return false; }
+        self.highlight_words.iter().any(|w| crate::core::format::mentions(&msg.body, w))
     }
 
     /// Follow a nickname change: highlights match the new nick, not the old

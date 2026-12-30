@@ -495,7 +495,7 @@ pub fn resolve_theme(name: &str, custom_overrides: &HashMap<String, String>) -> 
 fn parse_color(s: &str) -> anyhow::Result<Color> {
     let s = s.trim();
     if let Some(hex) = s.strip_prefix('#') {
-        if hex.len() == 6 {
+        if hex.len() == 6 && hex.is_ascii() {
             let r = u8::from_str_radix(&hex[0..2], 16)?;
             let g = u8::from_str_radix(&hex[2..4], 16)?;
             let b = u8::from_str_radix(&hex[4..6], 16)?;

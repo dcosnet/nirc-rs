@@ -72,6 +72,10 @@ pub struct Dispatcher {
     /// Shared flag: when false, IRC JOIN/PART/QUIT/KICK notices are suppressed.
     /// Toggled by Ctrl-V in the UI.
     pub show_join_quit: Arc<AtomicBool>,
+    /// Real name sent to IRC servers (`[global] realname`).
+    realname: Option<String>,
+    /// The IRC network connected last; commands go there.
+    irc_network: Option<String>,
     /// Where IRC connections report DCC transfers (the UI's transfer list).
     dcc_tx: Option<mpsc::UnboundedSender<crate::protocols::DccEvent>>,
     /// Folder for ADC downloads (`[transfers] download_dir`).
@@ -97,6 +101,8 @@ impl Dispatcher {
             show_join_quit: Arc::new(AtomicBool::new(true)),
             dcc_tx: None,
             download_dir: crate::config::TransferConfig::default().download_path(),
+            realname: None,
+            irc_network: None,
         }
     }
 
@@ -117,6 +123,15 @@ impl Dispatcher {
     /// Route DCC transfer events from IRC connections made after this call.
     pub fn set_dcc_events(&mut self, tx: mpsc::UnboundedSender<crate::protocols::DccEvent>) {
         self.dcc_tx = Some(tx);
+    }
+    /// Real name for IRC connections made after this call.
+    pub fn set_realname(&mut self, name: &str) {
+        self.realname = Some(name.trim().to_owned()).filter(|n| !n.is_empty());
+    }
+    /// Tell the user something in the window they are looking at, or Status.
+    async fn report_error(&self, protocol: ProtocolType, text: &str) {
+        let msg = ChatMessage::error(protocol, &self.current_channel(), text);
+        let _ = self.event_tx.send(DispatcherEvent::Message(msg)).await;
     }
     /// Folder ADC downloads are saved to.
     pub fn set_download_dir(&mut self, dir: std::path::PathBuf) {
@@ -152,6 +167,18 @@ impl Dispatcher {
     }
 
     async fn connect_irc(&mut self, server: &str) -> anyhow::Result<()> {
+        if let Some(old) = self.protocol_channels.get(&ProtocolType::Irc).filter(|t| !t.is_closed()).cloned() {
+            if self.irc_network.as_deref() == Some(server) {
+                // Connecting again replaces the connection.
+                let _ = old.send(Self::quit_for(ProtocolType::Irc)).await;
+                self.handles.retain(|h| !h.cmd_tx.same_channel(&old));
+            } else {
+                let first = self.irc_network.clone().unwrap_or_default();
+                let _ = self.event_tx.send(DispatcherEvent::Message(ChatMessage::notice(ProtocolType::Irc, "Status", &format!(
+                    "Two IRC networks at once: messages and commands now go to {server}. {first} stays connected, but you can only read there.")))).await;
+            }
+        }
+        self.irc_network = Some(server.to_owned());
         let (proto_tx, mut proto_rx) = mpsc::channel::<ProtocolCommand>(64);
         let (irc_cmd_tx, irc_cmd_rx) = mpsc::channel::<IrcCommand>(64);
         // Demux: ProtocolCommand -> IrcCommand. Break when the protocol
@@ -172,6 +199,8 @@ impl Dispatcher {
         // 6667 without. If the server string matches a configured ServerEntry,
         // use its TLS/SASL/password/auto_join settings.
         let entry = self.server_entries.iter().find(|e| e.name == server || e.address == server).cloned();
+        let nickname = entry.as_ref().and_then(|e| e.nickname.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| self.nickname.clone());
+        let username = entry.as_ref().and_then(|e| e.extra.get("username")).cloned();
         let dcc_ip = entry.as_ref().and_then(|e| e.extra.get("dcc_ip")).and_then(|s| s.parse().ok());
         let (host, port, use_tls, password, channels, client_cert, client_key,
              sasl_mechanism, sasl_username, sasl_password, sasl_client_cert, auto_reconnect) = if let Some(e) = entry {
@@ -196,8 +225,8 @@ impl Dispatcher {
             (h, p, use_tls, None, Vec::new(), None, None, None, None, None, None, true)
         };
         let config = IrcConfig {
-            server: host, network_name, port, nickname: self.nickname.clone(),
-            username: None, realname: None, password,
+            server: host, network_name, port, nickname, ui_nick: self.nickname.clone(),
+            username, realname: self.realname.clone(), password,
             use_tls, channels,
             tx: self.msg_tx.clone(),
             client_cert, client_key,
@@ -209,7 +238,14 @@ impl Dispatcher {
             show_join_quit: self.show_join_quit.clone(),
         };
         let server_owned = server.to_owned();
-        tokio::spawn(async move { match irc::run_irc(config, irc_cmd_rx).await { Ok(()) => info!(%server_owned, "IRC closed"), Err(e) => error!(%server_owned, %e, "IRC error") } });
+        let tx = self.msg_tx.clone();
+        tokio::spawn(async move {
+            let last = match irc::run_irc(config, irc_cmd_rx).await {
+                Ok(()) => { info!(%server_owned, "IRC closed"); ChatMessage::notice(ProtocolType::Irc, &server_owned, "Connection closed") }
+                Err(e) => { error!(%server_owned, %e, "IRC error"); ChatMessage::error(ProtocolType::Irc, &server_owned, &format!("Connection failed: {e}")) }
+            };
+            let _ = tx.send(last).await;
+        });
         self.protocol_channels.insert(ProtocolType::Irc, proto_tx.clone());
         self.handles.push(ProtocolHandle { protocol: ProtocolType::Irc, cmd_tx: proto_tx });
         let _ = self.event_tx.send(DispatcherEvent::ProtocolConnected { protocol: ProtocolType::Irc, server: server.to_owned() }).await;
@@ -248,7 +284,8 @@ impl Dispatcher {
             tx: self.msg_tx.clone(),
         };
         let server_owned = server.to_owned();
-        tokio::spawn(async move { match adc::run_adc(config, adc_cmd_rx).await { Ok(()) => info!(%server_owned, "ADC closed"), Err(e) => error!(%server_owned, %e, "ADC error") } });
+        let tx = self.msg_tx.clone();
+        tokio::spawn(async move { if let Err(e) = adc::run_adc(config, adc_cmd_rx).await { error!(%server_owned, %e, "ADC error"); let _ = tx.send(ChatMessage::error(ProtocolType::Adc, &server_owned, &format!("Connection failed: {e}"))).await; } });
         self.protocol_channels.insert(ProtocolType::Adc, proto_tx.clone());
         self.handles.push(ProtocolHandle { protocol: ProtocolType::Adc, cmd_tx: proto_tx });
         let _ = self.event_tx.send(DispatcherEvent::ProtocolConnected { protocol: ProtocolType::Adc, server: server.to_owned() }).await;
@@ -387,7 +424,8 @@ impl Dispatcher {
         };
         let config = StoatConfig { api_base, token, bot, tx: self.msg_tx.clone() };
         let srv = server.to_owned();
-        tokio::spawn(async move { match stoat::run_stoat(config, cmd_rx).await { Ok(()) => info!(%srv, "Stoat disconnected"), Err(e) => error!(%srv, %e, "Stoat error") } });
+        let tx = self.msg_tx.clone();
+        tokio::spawn(async move { if let Err(e) = stoat::run_stoat(config, cmd_rx).await { error!(%srv, %e, "Stoat error"); let _ = tx.send(ChatMessage::error(ProtocolType::Stoat, "Status", &format!("Connection failed: {e}"))).await; } });
         self.protocol_channels.insert(ProtocolType::Stoat, proto_tx.clone());
         self.handles.push(ProtocolHandle { protocol: ProtocolType::Stoat, cmd_tx: proto_tx });
         let _ = self.event_tx.send(DispatcherEvent::ProtocolConnected { protocol: ProtocolType::Stoat, server: server.to_owned() }).await;
@@ -506,7 +544,9 @@ impl Dispatcher {
             // --- Existing commands ---
             Command::Connect { protocol, server } => {
                 self.current_tab_protocol = Some(protocol);
-                if let Err(e) = self.connect(protocol, &server).await { debug!(%e, "Connect failed"); }
+                if let Err(e) = self.connect(protocol, &server).await {
+                    self.report_error(protocol, &format!("Cannot connect to {server}: {e}")).await;
+                }
             }
             Command::Disconnect { protocol } => {
                 if let Some(proto) = protocol {
@@ -1068,16 +1108,18 @@ impl Dispatcher {
     }
 
     /// Dispatch a protocol command to the channel for `proto`.
-    /// Guard: silently skip if the protocol is not connected.
+    /// Says so if the protocol is not connected.
     async fn send_to_protocol<F>(&self, proto: ProtocolType, build_cmd: F)
     where
         F: FnOnce(ProtocolType) -> ProtocolCommand,
     {
-        let tx = match self.protocol_channels.get(&proto) {
-            Some(tx) => tx,
-            None => return,
+        let sent = match self.protocol_channels.get(&proto) {
+            Some(tx) => tx.send(build_cmd(proto)).await.is_ok(),
+            None => false,
         };
-        let _ = tx.send(build_cmd(proto)).await;
+        if !sent {
+            self.report_error(proto, &format!("Not sent: {} is not connected (see /connect)", proto.label())).await;
+        }
     }
 
     /// Dispatch a protocol command to the channel for the current active tab's protocol.
@@ -1173,7 +1215,7 @@ impl Dispatcher {
                 }
                 cmd = self.cmd_rx.recv() => {
                     match cmd {
-                        Some(Command::Quit { .. }) => break,
+                        Some(cmd @ Command::Quit { .. }) => { self.handle_command(cmd).await; break; }
                         Some(cmd) => self.handle_command(cmd).await,
                         None => break,
                     }

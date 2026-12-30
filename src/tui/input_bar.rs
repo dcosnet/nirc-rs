@@ -33,7 +33,7 @@ pub enum InputAction {
     NextWindow,
     /// Switch to the previous window/tab (naim: Home key).
     PrevWindow,
-    /// Jump to the next window in creation order (Ctrl-N).
+    /// Jump to the next active window, or the next in order (Ctrl-N).
     JumpUnread,
     /// Jump back to the previously active window (Ctrl-B).
     JumpBack,
@@ -43,7 +43,7 @@ pub enum InputAction {
     CycleWinlist,
     /// Jump to the previous buffer (Ctrl-P).
     PrevBuffer,
-    /// Jump to the next active buffer (Ctrl-A).
+    /// Same as `JumpUnread` (Ctrl-A).
     NextActiveBuffer,
     /// Cycle through highlight nicks in chat history (Ctrl-Z).
     HighlightCycle,
@@ -233,6 +233,7 @@ pub fn handle_input_key(key: KeyEvent, app: &mut App, custom_bindings: Option<&H
         KeyCode::PageDown => InputAction::ScrollDown,
 
         // ── Tab / Shift-Tab ───────────────────────────────────────────
+        KeyCode::BackTab => InputAction::PrevWindowTab,
         KeyCode::Tab => {
             if key.modifiers.contains(KeyModifiers::SHIFT) {
                 InputAction::PrevWindowTab
@@ -656,7 +657,7 @@ pub fn truncate_to_width(s: &str, max_chars: usize) -> String {
 /// status bar. Kept compact so the top bar carries the full context and this
 /// bar acts as a quick at-a-glance secondary indicator.
 ///
-/// Format: `\u{25CF}/\u{25CB} Proto │ Nick: name │ Tab: title (N unread)`
+/// Format: `\u{25CF}/\u{25CB} Proto │ Nick: name │ Tab: title (N active)`
 #[allow(unused_assignments)]
 pub fn render_status_bar_naim(
     area: Rect,
@@ -716,20 +717,20 @@ pub fn render_status_bar_naim(
         x += nick_label.chars().count() as u16;
     }
 
-    // ── Separator + Tab: title (N unread) ───────────────────────────
+    // ── Separator + Tab: title (N active) ───────────────────────────
     if x + STATUS_SEP.chars().count() as u16 <= max_x {
         buf.set_string(x, area.y, STATUS_SEP, sep_style);
         x += STATUS_SEP.chars().count() as u16;
     }
-    let unread = app.active_tab().unread_count();
+    let waiting = app.waiting_windows();
     let title_str = truncate_to_width(&app.active_tab().title, 32);
-    let tab_label = if unread > 0 {
-        format!("Tab: {title_str} ({unread} unread)")
+    let tab_label = if waiting > 0 {
+        format!("Tab: {title_str} ({waiting} active)")
     } else {
         format!("Tab: {title_str}")
     };
     let tab_style = NaimStyle::pair(
-        if unread > 0 { palette.buddy_waiting_fg } else { palette.buddy_fg },
+        if waiting > 0 { palette.buddy_waiting_fg } else { palette.buddy_fg },
         palette.statusbar_bg,
     );
     if x + tab_label.chars().count() as u16 <= max_x {

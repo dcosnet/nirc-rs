@@ -326,7 +326,7 @@ fn default_menus() -> Vec<MenuBarEntry> {
             MI { label: String::new(), action: String::new(), separator: true },
             MI { label: "Jump to Window…\t__prompt:/jump ".into(), action: "__prompt:/jump ".into(), separator: false },
             MI { label: "Jump Back\t/jumpback".into(), action: "/jumpback".into(), separator: false },
-            MI { label: "Next Window\tCtrl-N".into(), action: "__internal:ctrl_n".into(), separator: false },
+            MI { label: "Next Active\tCtrl-N".into(), action: "__internal:ctrl_n".into(), separator: false },
             MI { label: String::new(), action: String::new(), separator: true },
             MI { label: "Redraw Screen".into(), action: "__internal:redraw".into(), separator: false },
             MI { label: "Debug Console\tEsc closes".into(), action: "__internal:console".into(), separator: false },

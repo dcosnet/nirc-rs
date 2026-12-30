@@ -9,7 +9,7 @@ terminal window, laid out the way naim was: a chat area, a one-line status
 bar on top, a one-line input bar below, and a window list on the right. No
 browser engine, no JavaScript runtime.
 
-**Version:** 0.13.0
+**Version:** 0.14.0
 **License:** GPL-3.0-or-later
 **Author:** Jeremy Anderson — dcos.net
 **Repository:** https://github.com/dcosnet/nirc-rs
@@ -26,7 +26,8 @@ browser engine, no JavaScript runtime.
 | **TUI** | ratatui widgets: the chat view, window list, status and input bars, F1 menu bar and the debug console. |
 
 Each protocol is a cargo feature. All five are on by default; build a smaller
-client with, for example, `cargo build --release --no-default-features --features irc,matrix`.
+client with flags to the build script, for example `./build.sh --irc` for IRC
+only or `./build.sh --irc --matrix`; `./build.sh --help` lists them.
 IRC is always present: it carries the Status window and command routing.
 
 ---
@@ -55,9 +56,20 @@ implements.
 ### Windows
 
 Every window keeps its own message buffer, input line, cursor, command
-history, scroll position and unread count. `Ctrl-N` walks the windows in
-the order they were created, across all protocols, skipping IRC channels you
-have not joined; the same number of presses always lands on the same window.
+history, scroll position and unread count.
+
+`Ctrl-N` catches up first: it goes to the window with the newest unseen
+message, then to the others by how many messages are waiting in them. Once
+you have seen them all it walks through the windows in the order they were
+opened, across all protocols. Only messages from people count, not joins or
+server notices. The status bar shows how many windows are active.
+
+Everything that belongs to no conversation (server messages, errors, command
+output, notices from services) goes to the one `Status` window. With several
+networks each line there names its network. ADC hubs keep their own window,
+because the hub is the chat room. Quits and nickname changes show in the
+channels the person is in.
+
 The window list (`F4`: Auto / Visible / Hidden) shows a protocol badge,
 unread marks and the active window.
 
@@ -290,10 +302,10 @@ desktop notification through `notify-send` (libnotify) when it is installed.
 | `Left` / `Right` | Move the cursor |
 | `Home` / `End` | Previous / next window |
 | `Insert` | Scroll to the bottom |
-| `Ctrl-N` | Next window (creation order) |
+| `Ctrl-N` | Next active window: newest, then busiest, then in order |
 | `Ctrl-B` | Previous active window |
 | `Ctrl-P` | Previous buffer |
-| `Ctrl-A` | Next active buffer |
+| `Ctrl-A` | Same as `Ctrl-N` |
 | `Ctrl-Z` | Cycle through highlights |
 | `Ctrl-W` | Delete the word before the cursor |
 | `Ctrl-K` | Delete to the end of the line |
@@ -301,7 +313,7 @@ desktop notification through `notify-send` (libnotify) when it is installed.
 | `Ctrl-L` | Clear the window |
 | `Ctrl-V` | Toggle join/part/quit notices |
 | `Ctrl-C` | Quit |
-| `Tab` / `Shift-Tab` | Complete, or next / previous window on an empty line |
+| `Tab` / `Shift-Tab` | Complete a nick, channel or command (again for the next match), or next / previous window on an empty line |
 | `F1` | Menu bar |
 | `F4` | Window list visibility |
 | `PgUp` / `PgDn` | Scroll (PgUp holds the view; PgDn at the bottom releases it) |

@@ -5,7 +5,7 @@
 //! ratatui Styles, plus the Tui terminal wrapper and event polling.
 
 use crossterm::{
-    event::{self, Event, KeyEvent},
+    event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEvent, KeyEventKind},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -47,7 +47,20 @@ impl Tui {
             std::env::set_var("LC_ALL", "C.UTF-8");
         }
         enable_raw_mode()?;
-        execute!(io::stdout(), EnterAlternateScreen)?;
+        // A crash must not leave the shell in raw mode on the wrong screen,
+        // and one in a background task must not write over the display.
+        let ui = std::thread::current().id();
+        let report = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if std::thread::current().id() == ui {
+                let _ = disable_raw_mode();
+                let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen, crossterm::cursor::Show);
+                report(info);
+            } else {
+                tracing::error!("internal error: {info}");
+            }
+        }));
+        execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
         let backend = CrosstermBackend::new(io::stdout());
         let terminal = Terminal::new(backend)?;
         info!("TUI initialized (UTF-8 locale forced)");
@@ -56,7 +69,7 @@ impl Tui {
 
     pub fn restore(&mut self) -> TuiResult<()> {
         disable_raw_mode()?;
-        execute!(self.terminal.backend_mut(), LeaveAlternateScreen)?;
+        execute!(self.terminal.backend_mut(), DisableBracketedPaste, LeaveAlternateScreen)?;
         self.terminal.show_cursor()?;
         Ok(())
     }
@@ -96,6 +109,7 @@ pub enum TuiEvent {
 pub fn poll_event(timeout_ms: u64) -> TuiResult<Option<TuiEvent>> {
     if event::poll(std::time::Duration::from_millis(timeout_ms))? {
         match event::read()? {
+            Event::Key(k) if k.kind == KeyEventKind::Release => Ok(None),
             Event::Key(k) => Ok(Some(TuiEvent::Key(k))),
             Event::Resize(..) => Ok(Some(TuiEvent::Resize)),
             Event::Paste(s) => Ok(Some(TuiEvent::Paste(s))),

@@ -41,13 +41,13 @@ reducing binary size, compile time, and attack surface.
 
 ```sh
 # IRC only (smallest, fastest compile)
-cargo build --release --no-default-features --features irc
+./build.sh --irc
 
 # IRC + Matrix only
-cargo build --release --no-default-features --features irc,matrix
+./build.sh --irc --matrix
 
 # IRC + Discord only
-cargo build --release --no-default-features --features irc,discord
+./build.sh --irc --discord
 
 # All protocols (default)
 cargo build --release
@@ -198,11 +198,11 @@ The tab title and status bar update immediately to reflect your new nick.
 ### Switching between windows
 
 - `Home` / `End` — cycle through previous / next window
-- `Ctrl-N` — next window, in the order windows were opened
+- `Ctrl-N` — next active window (newest message, then busiest), then in the order windows were opened
 - `Ctrl-B` — jump back to the previously active window
 - `Ctrl-P` — go to previous buffer
-- `Ctrl-A` — go to next active buffer
-- `Tab` — if input is empty, cycles to the next window
+- `Ctrl-A` — same as `Ctrl-N`
+- `Tab` — completes a nick, channel or command; on an empty line, the next window
 - `F4` — toggle the window list sidebar
 
 ### Scrolling
@@ -223,10 +223,10 @@ The tab title and status bar update immediately to reflect your new nick.
 | `Left` / `Right` | Move cursor |
 | `Home` / `End` | Prev / next window |
 | `Insert` | Scroll to bottom (unlock auto-scroll) |
-| `Ctrl-N` | Next window (creation order) |
+| `Ctrl-N` | Next active window, then in order |
 | `Ctrl-B` | Jump back to previous window |
 | `Ctrl-P` | Previous buffer |
-| `Ctrl-A` | Next active buffer |
+| `Ctrl-A` | Same as `Ctrl-N` |
 | `Ctrl-Z` | Cycle through highlights |
 | `Ctrl-V` | Toggle join/part/quit notices |
 | `Ctrl-W` | Delete word before cursor |

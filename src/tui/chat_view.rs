@@ -109,6 +109,7 @@ impl<'a> ChatView<'a> {
 
     /// Format timestamp as `[HH:MM:SS] ` (naim default).
     fn format_timestamp(t: &chrono::DateTime<chrono::Utc>) -> String {
+        let t = t.with_timezone(&chrono::Local);
         format!(
             "[{:02}:{:02}:{:02}] ",
             t.hour(),
@@ -121,6 +122,7 @@ impl<'a> ChatView<'a> {
     /// parentheses: `(HH:MM:SS) `. This gives an immediate visual cue that the
     /// time was confirmed by the server, not the local clock.
     fn format_remote_timestamp(t: &chrono::DateTime<chrono::Utc>) -> String {
+        let t = t.with_timezone(&chrono::Local);
         format!(
             "({:02}:{:02}:{:02}) ",
             t.hour(),
@@ -134,8 +136,7 @@ impl<'a> ChatView<'a> {
         if msg.is_own {
             return false;
         }
-        let body = crate::core::format::strip(&msg.body).to_lowercase();
-        self.highlight_nicks.iter().any(|n| body.contains(&n.to_lowercase()))
+        self.highlight_nicks.iter().any(|n| crate::core::format::mentions(&msg.body, n))
     }
 
     /// Check if the message source looks like a channel (starts with # or !).

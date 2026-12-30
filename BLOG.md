@@ -1,4 +1,4 @@
-# nirc-rs 0.13.0 — six chat networks, one naim-style terminal
+# nirc-rs 0.14.0 — six chat networks, one naim-style terminal
 
 *Jeremy Anderson · dcos.net · GPL-3.0-or-later*
 
@@ -7,6 +7,14 @@ one input line at the bottom, a window list down the side, and keys that
 never make you reach for a mouse. nirc-rs keeps that layout and puts
 today's networks behind it — IRC, Matrix, ADC/DC++, Discord, Stoat and DCTS —
 in a single Rust binary with no browser engine and no JavaScript runtime.
+
+## 0.14.0: catching up, and staying connected
+
+`Ctrl-N` takes you to the newest message, then to the busiest windows, and
+goes back to walking through them in order once you have seen everything.
+All server chatter lives in one Status window. When a connection drops,
+nirc-rs comes back under your nickname and in every channel you had joined,
+and tells you when something you typed could not be sent.
 
 ## 0.13.0: colours and ANSI art
 
@@ -58,7 +66,7 @@ which never had network code, are gone.
 (`/alias hi /msg $1 hello $greeting`). Desktop notifications go through
 `notify-send`. `show_timestamps`, `download_dir` and `auto_accept_from`
 do what they say. `Ctrl-U` clears the line, AltGr types its character, and
-`Ctrl-N` walks windows in the order you opened them.
+`Ctrl-N` finds the active windows first.
 
 ## Getting it
 
@@ -71,7 +79,7 @@ cargo build --release
 
 You need a Rust toolchain, a C compiler and SQLite (for Matrix encryption
 keys). Each protocol is a cargo feature, so
-`cargo build --release --no-default-features --features irc,matrix` gives
+`./build.sh --irc --matrix` gives
 you just those two. [QUICKSTART.md](QUICKSTART.md) walks through IRC with
 SASL, ADC, the vault and file transfers; [README.md](README.md) has every
 command and setting.

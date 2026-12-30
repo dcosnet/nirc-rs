@@ -211,6 +211,18 @@ pub fn strip(input: &str) -> Cow<'_, str> {
     }
 }
 
+/// Whether `text` mentions `word` as a word of its own, in any case. Both
+/// ends must not continue a name, so "al" is not in "shall", while names
+/// with punctuation such as "a-b" or "[x]" are found.
+pub fn mentions(text: &str, word: &str) -> bool {
+    if word.is_empty() { return false; }
+    let (text, word) = (strip(text).to_lowercase(), word.to_lowercase());
+    let inside = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    text.match_indices(&word).any(|(i, m)| {
+        !inside(text[..i].chars().next_back()) && !inside(text[i + m.len()..].chars().next())
+    })
+}
+
 /// Bytes 0x80-0xFF of code page 437, the DOS character set ANSI art uses.
 const CP437: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{a0}";
 /// Bytes 0x80-0x9F of Windows-1252; the rest equals Latin-1.
@@ -299,6 +311,13 @@ mod tests {
         for s in ["\x1b", "\x1b[", "\x1b[3", "\x1b]", "\x03", "\x04", "\x04ff", "\x1b[38;5m", "\x1b[38;2;1m", "\x1b[99999999999m"] {
             assert_eq!(strip(s).replace("ff", ""), "", "{s:?}");
         }
+    }
+
+    #[test]
+    fn mentions_whole_names_only() {
+        for t in ["al", "hey AL!", "al: hi", "\x034al\x03 \u{e9}", "shall we, al?", "<al>"] { assert!(mentions(t, "al"), "{t}"); }
+        for t in ["shall", "al_", "also", "\u{e9}al", ""] { assert!(!mentions(t, "al"), "{t}"); }
+        assert!(mentions("ping a-b[x]", "A-B[x]") && mentions("so [x], hi", "[x]") && !mentions("x", ""));
     }
 
     #[test]

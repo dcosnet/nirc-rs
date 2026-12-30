@@ -95,7 +95,9 @@ struct AppContext {
     /// Transfer ticker tick timer.
     xfer_ticker_timer: std::time::Instant,
     /// Show join/quit/part/kick notifications (toggled by Ctrl-V).
-    show_join_quit: bool,
+    show_join_quit: Arc<std::sync::atomic::AtomicBool>,
+    /// See `history::save_all`.
+    saved_history: history::Saved,
     /// Config hot-reload: last known mtime of config.toml.
     last_config_mtime: Option<std::time::SystemTime>,
     /// Terminal title cache to avoid redundant OSC writes.
@@ -362,7 +364,8 @@ async fn main() -> anyhow::Result<()> {
         highlight_cycle_idx: 0,
         xfer_ticker_idx: 0,
         xfer_ticker_timer: std::time::Instant::now(),
-        show_join_quit: true,
+        show_join_quit: Arc::new(true.into()),
+        saved_history: history::Saved::new(),
         last_config_mtime: config_mtime(),
         last_terminal_title: String::new(),
         last_history_save: std::time::Instant::now(),
@@ -371,7 +374,7 @@ async fn main() -> anyhow::Result<()> {
         cached_local_ip_at: std::time::Instant::now(),
         session_state: std::collections::HashMap::new(),
     };
-    ctx.app.ensure_tab(ProtocolType::Irc, "Status", "Status", true);
+    ctx.app.status_tab();
     // Sync highlight nicks to App so route_message can detect mentions.
     ctx.app.set_highlight_nicks(ctx.highlight_nicks.clone());
 
@@ -397,14 +400,13 @@ async fn main() -> anyhow::Result<()> {
                 cfg_path.display(),
             )
         };
-        let (proto, target) = status_target(&ctx);
-        let msg = ChatMessage::notice(proto, &target, &notice);
-        ctx.app.route_message(msg);
+        ctx.app.route_message(ChatMessage::notice(ProtocolType::Irc, "Status", &notice));
     }
 
     // Load scrollback history from disk.
     let loaded = history::load_all(ctx.config.appearance.max_scrollback);
     for (_tab_id, protocol, source, messages) in loaded {
+        if is_connection_history(&ctx.config, protocol, &source) { continue; }
         let idx = ctx.app.ensure_tab(protocol, &source, &source, false);
         if let Some(tab) = ctx.app.tab_at_mut(idx) {
             tab.prepend_messages(messages);
@@ -464,6 +466,8 @@ async fn main() -> anyhow::Result<()> {
     let mut dispatcher = Dispatcher::new(dispatcher_cmd_rx, event_tx, config.global.nickname.clone());
     dispatcher.set_server_entries(config.servers.clone());
     dispatcher.set_dcc_events(dcc_tx);
+    dispatcher.set_realname(&config.global.realname);
+    ctx.show_join_quit = dispatcher.show_join_quit.clone();
     dispatcher.set_download_dir(config.transfers.download_path());
     // Feed persisted Matrix tokens into the dispatcher for session resume.
     dispatcher.set_matrix_tokens(ctx.matrix_tokens.clone());
@@ -519,7 +523,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Track last-synced tab context to avoid spamming SetTabContext.
-    let mut last_synced_tab_idx: usize = usize::MAX;
+    let mut last_synced_tab = String::new();
     let mut last_synced_tab_protocol = ProtocolType::Irc;
 
     info!("All subsystems initialized. Entering main loop.");
@@ -533,6 +537,7 @@ async fn main() -> anyhow::Result<()> {
     let tick_rate = 200u64;
     let mut notification_flash: Option<std::time::Instant> = None;
     let mut last_tick = std::time::Instant::now();
+    let mut last_work = std::time::Instant::now();
 
     loop {
         // Compute dt for console animation.
@@ -582,7 +587,7 @@ async fn main() -> anyhow::Result<()> {
             //   │                                              │
             //   ├──────────────────────────────────────────────┤
             //   │ BOTTOM status bar (1 row)                    │
-            //   │ ● Proto │ Nick: name │ Tab: title (N unread) │
+            //   │ ● Proto │ Nick: name │ Tab: title (N active) │
             //   ├──────────────────────────────────────────────┤
             //   │ Input bar (1 row)                            │
             //   └──────────────────────────────────────────────┘
@@ -670,14 +675,6 @@ async fn main() -> anyhow::Result<()> {
                 // is false, e.g. an IRC channel we just parted but haven't
                 // switched away from) so the highlight stays visible.
                 let active_id = ctx.app.active_tab().id.clone();
-                // Check if any VISIBLE per-network server tab exists (i.e. an
-                // is_server tab whose id is NOT the global "IRC:Status"
-                // console and is not hidden). If so, hide "IRC:Status" from
-                // the winlist. If the network tab is hidden, show Status so
-                // the user always has at least one visible tab.
-                let has_network_tab = (0..ctx.app.tab_count())
-                    .filter_map(|i| ctx.app.tab_at(i))
-                    .any(|t| t.is_server && t.id != "IRC:Status" && !t.hidden);
                 // Project borrowed tabs into lightweight WinlistEntry values.
                 // This avoids deep-cloning every Tab (and its entire Vec<
                 // ChatMessage> message history) on every frame — the old
@@ -687,13 +684,6 @@ async fn main() -> anyhow::Result<()> {
                 let entries: Vec<WinlistEntry<'_>> = (0..ctx.app.tab_count())
                     .filter_map(|i| ctx.app.tab_at(i))
                     .filter(|t| {
-                        // Hide the global Status console when a real network
-                        // tab exists. The Status tab is still alive in memory
-                        // (so global notices have somewhere to go when no
-                        // network tab is active), just not shown.
-                        if has_network_tab && t.id == "IRC:Status" {
-                            return false;
-                        }
                         t.is_in_winlist() || t.id == active_id
                     })
                     .map(WinlistEntry::from_tab)
@@ -802,7 +792,32 @@ async fn main() -> anyhow::Result<()> {
         })?;
 
         // ── Poll events ───────────────────────────────────────────────────
-        match poll_event(tick_rate)? {
+        // Sync the active tab's protocol+source to the dispatcher
+        // so /me, /join, /say, /part route to the correct protocol.
+        // Only send when the tab actually changes.
+        if let Some(tab) = ctx.app.tab_at(ctx.active_tab_idx) {
+            if tab.id != last_synced_tab
+                || tab.protocol != last_synced_tab_protocol
+            {
+                // Extract source from tab.id ("Mtx:!room:org" → "!room:org").
+                // Status is no target: commands that need one do nothing.
+                let source = if tab.id == crate::core::app::STATUS_ID { String::new() } else {
+                    tab.id.split_once(':').map_or_else(|| tab.id.clone(), |(_, s)| s.to_owned())
+                };
+                let _ = dispatcher_cmd_tx.send(Command::SetTabContext {
+                    protocol: tab.protocol,
+                    source,
+                }).await;
+                last_synced_tab.clone_from(&tab.id);
+                last_synced_tab_protocol = tab.protocol;
+            }
+        }
+
+        // Typing or holding a key must not keep messages from arriving.
+        let due = std::time::Duration::from_millis(tick_rate).saturating_sub(last_work.elapsed());
+        let event = if due.is_zero() { Some(TuiEvent::Tick) } else { poll_event(due.as_millis().max(1) as u64)? };
+        if matches!(event, Some(TuiEvent::Tick)) { last_work = std::time::Instant::now(); }
+        match event {
             Some(TuiEvent::Key(key)) => {
                 // Menu bar intercepts ALL keys when active.
                 if ctx.menubar.active {
@@ -873,6 +888,8 @@ async fn main() -> anyhow::Result<()> {
                         }
                         // If expansion produced a slash command, route as command.
                         if expanded.starts_with('/') {
+                            // A command is one line, also when it was pasted.
+                            let expanded = expanded.replace('\n', " ");
                             if let Some(cmd) = parse_command(&expanded) {
                                 if matches!(&cmd, Command::Quit { .. }) {
                                     let _ = dispatcher_cmd_tx.send(Command::Quit { reason: None }).await;
@@ -900,6 +917,7 @@ async fn main() -> anyhow::Result<()> {
                             }
                         }
                         let expanded = expanded.strip_prefix('/').filter(|_| expanded.starts_with("//")).map(str::to_owned).unwrap_or(expanded);
+                        if refuse_status_text(&mut ctx.app) { continue; }
                         // User typed input — release scroll lock on the active tab.
                         ctx.scroll_offsets.insert(ctx.active_tab_idx, 0);
                         // Bump the active tab's last-activity timestamp so Ctrl-N
@@ -982,38 +1000,18 @@ async fn main() -> anyhow::Result<()> {
                         break;
                     }
                     InputAction::NextWindow => {
-                        let count = ctx.app.tab_count();
-                        if count > 1 {
-                            ctx.prev_tab_idx = ctx.active_tab_idx;
-                            let next = (ctx.active_tab_idx + 1) % count;
-                            ctx.app.switch_tab(next);
-                            ctx.active_tab_idx = next;
-                            ctx.scroll_offsets.insert(next, 0);
-                            bump_winlist(&mut ctx.winlist_show_time, &ctx.winlist_vis);
-                        }
-                    }
-                    InputAction::PrevWindow => {
-                        let count = ctx.app.tab_count();
-                        if count > 1 {
-                            ctx.prev_tab_idx = ctx.active_tab_idx;
-                            let prev = if ctx.active_tab_idx == 0 { count - 1 } else { ctx.active_tab_idx - 1 };
-                            ctx.app.switch_tab(prev);
-                            ctx.active_tab_idx = prev;
-                            ctx.scroll_offsets.insert(prev, 0);
-                            bump_winlist(&mut ctx.winlist_show_time, &ctx.winlist_vis);
-                        }
-                    }
-                    InputAction::JumpUnread => {
-                        // Ctrl-N: next tab in creation order, across all
-                        // protocols (see App::next_cyclable_tab).
                         let next = ctx.app.next_cyclable_tab(ctx.active_tab_idx);
-                        if next != ctx.active_tab_idx {
-                            ctx.prev_tab_idx = ctx.active_tab_idx;
-                            ctx.app.switch_tab(next);
-                            ctx.active_tab_idx = next;
-                            ctx.scroll_offsets.insert(next, 0);
-                            bump_winlist(&mut ctx.winlist_show_time, &ctx.winlist_vis);
-                        }
+                        show_window(&mut ctx, next);
+                    }
+                    InputAction::PrevWindowTab if !ctx.app.active_tab().input.is_empty() => {}
+                    InputAction::PrevWindow | InputAction::PrevWindowTab => {
+                        let prev = ctx.app.prev_tab_by_priority(ctx.active_tab_idx);
+                        show_window(&mut ctx, prev);
+                    }
+                    InputAction::JumpUnread | InputAction::NextActiveBuffer => {
+                        // Ctrl-N, Ctrl-A: waiting windows first, then in order.
+                        let next = ctx.app.next_window();
+                        show_window(&mut ctx, next);
                     }
                     InputAction::JumpBack => {
                         if ctx.prev_tab_idx != ctx.active_tab_idx {
@@ -1035,18 +1033,16 @@ async fn main() -> anyhow::Result<()> {
                         };
                     }
                     InputAction::ToggleJoinQuit => {
-                        ctx.show_join_quit = !ctx.show_join_quit;
+                        let shown = !ctx.show_join_quit.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+                        ctx.app.route_message(ChatMessage::notice(ProtocolType::Irc, "Status",
+                            if shown { "Join, part and quit notices are shown" } else { "Join, part and quit notices are hidden" }));
                     }
                     InputAction::TabComplete => {
-                        let tab = ctx.app.active_tab();
-                        if tab.input.is_empty() {
-                            let count = ctx.app.tab_count();
-                            if count > 1 {
-                                ctx.prev_tab_idx = ctx.active_tab_idx;
-                                let next = (ctx.active_tab_idx + 1) % count;
-                                ctx.app.switch_tab(next);
-                                ctx.active_tab_idx = next;
-                            }
+                        if ctx.app.active_tab().input.is_empty() {
+                            let next = ctx.app.next_cyclable_tab(ctx.active_tab_idx);
+                            show_window(&mut ctx, next);
+                        } else {
+                            ctx.app.complete_word();
                         }
                     }
                     InputAction::ScrollUp => {
@@ -1066,26 +1062,8 @@ async fn main() -> anyhow::Result<()> {
                         }
                     }
                     InputAction::PrevBuffer => {
-                        // Ctrl-P: previous buffer in priority order.
                         let prev = ctx.app.prev_tab_by_priority(ctx.active_tab_idx);
-                        if prev != ctx.active_tab_idx {
-                            ctx.prev_tab_idx = ctx.active_tab_idx;
-                            ctx.app.switch_tab(prev);
-                            ctx.active_tab_idx = prev;
-                            ctx.scroll_offsets.insert(prev, 0);
-                            bump_winlist(&mut ctx.winlist_show_time, &ctx.winlist_vis);
-                        }
-                    }
-                    InputAction::NextActiveBuffer => {
-                        // Ctrl-A: next active buffer (same priority ordering as Ctrl-N).
-                        let next = ctx.app.next_cyclable_tab(ctx.active_tab_idx);
-                        if next != ctx.active_tab_idx {
-                            ctx.prev_tab_idx = ctx.active_tab_idx;
-                            ctx.app.switch_tab(next);
-                            ctx.active_tab_idx = next;
-                            ctx.scroll_offsets.insert(next, 0);
-                            bump_winlist(&mut ctx.winlist_show_time, &ctx.winlist_vis);
-                        }
+                        show_window(&mut ctx, prev);
                     }
                     InputAction::HighlightCycle => {
                         // Ctrl-Z: cycle through recent highlight nicks, scroll to their message.
@@ -1095,9 +1073,10 @@ async fn main() -> anyhow::Result<()> {
                         }
                         if !ctx.highlight_senders.is_empty() {
                             let (ref nick, msg_idx) = ctx.highlight_senders[ctx.highlight_cycle_idx];
+                            let id = ctx.app.active_tab().id.clone();
                             let notice = ChatMessage::notice(
                                 ctx.app.active_tab().protocol,
-                                &ctx.app.active_tab().id,
+                                id.split_once(':').map_or(id.as_str(), |(_, target)| target),
                                 &format!("[highlight] {}", nick),
                             );
                             ctx.app.route_message(notice);
@@ -1121,12 +1100,15 @@ async fn main() -> anyhow::Result<()> {
                             tab.set_highlight_locked(false);
                         }
                     }
-                    _ => {}
                 }
             }
             Some(TuiEvent::Resize) => {}
             Some(TuiEvent::Paste(text)) => {
-                for c in text.chars() { ctx.app.insert_char(c); }
+                // Lines stay apart; Enter sends them one by one.
+                let text = text.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "    ");
+                for c in text.trim_end_matches('\n').chars().filter(|c| *c == '\n' || !c.is_control()) {
+                    ctx.app.insert_char(c);
+                }
             }
             Some(TuiEvent::Tick) => {
                 // Config hot-reload: check if config file changed.
@@ -1149,7 +1131,7 @@ async fn main() -> anyhow::Result<()> {
 
                 // Periodic scrollback save (every 30 seconds).
                 if ctx.last_history_save.elapsed() >= std::time::Duration::from_secs(30) {
-                    history::save_all(&ctx.app, ctx.config.appearance.max_scrollback);
+                    history::save_all(&ctx.app, ctx.config.appearance.max_scrollback, &mut ctx.saved_history);
                     ctx.last_history_save = std::time::Instant::now();
                 }
 
@@ -1173,30 +1155,18 @@ async fn main() -> anyhow::Result<()> {
                         "__server_list" => {
                             // List connected servers across all tabs.
                             let mut lines = String::from("Connected servers:\n");
-                            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-                            for i in 0..ctx.app.tab_count() {
-                                if let Some(tab) = ctx.app.tab_at(i) {
-                                    if tab.is_server && seen.insert(tab.id.clone()) {
-                                        let marker = if i == ctx.active_tab_idx { "*" } else { " " };
-                                        lines.push_str(&format!("{} [{}] {} {}\n",
-                                            marker, i, tab.protocol, tab.title));
-                                    }
-                                }
+                            for (protocol, name) in ctx.app.networks() {
+                                lines.push_str(&format!("  {protocol} {name}\n"));
                             }
-                            if seen.is_empty() {
+                            if ctx.app.networks().is_empty() {
                                 lines.push_str("(no connections)\n");
                             }
                             let msg = ChatMessage::notice(ProtocolType::Irc, "Status", &lines);
                             ctx.app.route_message(msg);
                         }
                         "__internal:ctrl_n" => {
-                            // Next unread window (same logic as Ctrl-N key binding).
-                            let next = ctx.app.next_cyclable_tab(ctx.active_tab_idx);
-                            if next != ctx.active_tab_idx {
-                                ctx.prev_tab_idx = ctx.active_tab_idx;
-                                ctx.app.switch_tab(next);
-                                ctx.active_tab_idx = next;
-                            }
+                            let next = ctx.app.next_window();
+                            show_window(&mut ctx, next);
                         }
                         "__internal:redraw" => ctx.force_redraw = true,
                         "__internal:console" => ctx.console_anim = ctx.console_anim.toggle(),
@@ -1228,26 +1198,6 @@ async fn main() -> anyhow::Result<()> {
                                 ctx.app.active_tab_mut().input_cursor = prompt.len();
                             }
                         }
-                    }
-                }
-
-                // Sync the active tab's protocol+source to the dispatcher
-                // so /me, /join, /say, /part route to the correct protocol.
-                // Only send when the tab actually changes.
-                if let Some(tab) = ctx.app.tab_at(ctx.active_tab_idx) {
-                    if ctx.active_tab_idx != last_synced_tab_idx
-                        || tab.protocol != last_synced_tab_protocol
-                    {
-                        // Extract source from tab.id ("Mtx:!room:org" → "!room:org").
-                        let source = tab.id.split_once(':')
-                            .map(|(_, s)| s.to_owned())
-                            .unwrap_or_else(|| tab.id.clone());
-                        let _ = dispatcher_cmd_tx.send(Command::SetTabContext {
-                            protocol: tab.protocol,
-                            source,
-                        }).await;
-                        last_synced_tab_idx = ctx.active_tab_idx;
-                        last_synced_tab_protocol = tab.protocol;
                     }
                 }
 
@@ -1360,14 +1310,9 @@ async fn main() -> anyhow::Result<()> {
                                     // BEFORE route_message, so we can detect new messages
                                     // arriving on a frozen tab and increment its scroll
                                     // offset to keep the highlight visible.
-                                    let dest_source = if msg.kind == MessageKind::Private || msg.kind == MessageKind::Error {
-                                        if msg.is_own { msg.source.clone() } else { msg.sender.clone() }
-                                    } else { msg.source.clone() };
-                                    let dest_tab_key = format!("{}:{}", msg.protocol.tag(), dest_source);
-                                    let was_highlight_locked = ctx.app.find_tab(msg.protocol, &dest_source)
-                                        .and_then(|idx| ctx.app.tab_at(idx))
-                                        .map(|t| t.is_highlight_locked())
-                                        .unwrap_or(false);
+                                    let (dest_protocol, dest_target) = ctx.app.window_for(&msg);
+                                    let locked = ctx.app.find_tab(dest_protocol, &dest_target)
+                                        .filter(|&idx| ctx.app.tab_at(idx).is_some_and(|t| t.is_highlight_locked()));
                                     ctx.app.route_message(msg);
                                     // If the tab was highlight-locked (frozen at a
                                     // highlight line) and this new message went to the
@@ -1376,11 +1321,8 @@ async fn main() -> anyhow::Result<()> {
                                     // This is what "pauses the buffer" means: new messages
                                     // pile up below the visible window, and the user must
                                     // press PgDn or switch to the tab to catch up.
-                                    if was_highlight_locked {
-                                        if let Some(idx) = ctx.app.find_tab_by_key(&dest_tab_key) {
-                                            let e = ctx.scroll_offsets.entry(idx).or_insert(0);
-                                            *e += 1;
-                                        }
+                                    if let Some(idx) = locked {
+                                        *ctx.scroll_offsets.entry(idx).or_insert(0) += 1;
                                     }
                                     // Do NOT reset scroll_offsets here — if the user has
                                     // scrolled up, new messages should NOT auto-scroll the view.
@@ -1453,30 +1395,11 @@ async fn main() -> anyhow::Result<()> {
                                             && cfg!(target_os = "linux"));
                                 }
                             }
-                            // Proactively create a per-network tab so all
-                            // subsequent connection notices (001 welcome,
-                            // ISUPPORT dump, MOTD, disconnect/reconnect, etc.)
-                            // land in ONE tab named after the network —
-                            // instead of fragmenting across `<our_nick>`,
-                            // `""`, and `<host>` ghost tabs.
-                            //
-                            // `server` here is the user-supplied network
-                            // name (e.g. "libera") from Command::Connect,
-                            // which the dispatcher forwarded verbatim.
-                            // The IRC backend uses config.network_name
-                            // (also set to this value) as the ChatMessage
-                            // source for all non-channel/non-PM notices,
-                            // so they'll route_message into this same tab.
+                            // Server messages of every network share the Status
+                            // window (an ADC hub has its own). Show it.
                             if !server.is_empty() {
-                                let idx = ctx.app.ensure_tab(protocol, server, server, true);
-                                // Switch to the network tab on first connect
-                                // so the user lands there immediately.
-                                if ctx.active_tab_idx != idx {
-                                    ctx.prev_tab_idx = ctx.active_tab_idx;
-                                    ctx.app.switch_tab(idx);
-                                    ctx.active_tab_idx = idx;
-                                    ctx.scroll_offsets.insert(idx, 0);
-                                }
+                                let idx = ctx.app.add_network(protocol, server);
+                                show_window(&mut ctx, idx);
                             }
                             plugin_manager.dispatch_hook(&HookEvent::ProtocolConnected { protocol, server: server.clone() });
                         }
@@ -1557,7 +1480,11 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Save scrollback to disk on clean exit.
-    history::save_all(&ctx.app, ctx.config.appearance.max_scrollback);
+    history::save_all(&ctx.app, ctx.config.appearance.max_scrollback, &mut ctx.saved_history);
+    // Let the goodbye reach the servers.
+    if !ctx.connected_protocols.is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
     // Reset terminal title on exit.
     set_terminal_title("nirc");
 
@@ -1792,7 +1719,7 @@ async fn handle_user_command(
                 "\n",
                 "  Other\n",
                 "    /echo <text>               Display text\n",
-                "    /jump [winname]            Jump to window / next unread\n",
+                "    /jump [winname]            Jump to window / next active (like Ctrl-N)\n",
                 "    /jumpback                  Jump to previous window\n",
                 "    /winlist [HIDDEN|VISIBLE|AUTO]\n",
                 "    /save                      Save config\n",
@@ -1810,7 +1737,8 @@ async fn handle_user_command(
                 "    /quit                      Quit\n",
                 "\n",
                 "Keys: End/Home=windows, Delete=del char, Insert=scroll bottom,\n",
-                "      Ctrl-N=next window, Ctrl-B=jump back, Ctrl-P=prev buffer,\n",
+                "      Ctrl-N=next active window (newest, then busiest), then in order,\n",
+                "      Ctrl-B=jump back, Ctrl-P=prev buffer,\n",
                 "      Ctrl-A=next active, Ctrl-Z=highlight cycle,\n",
                 "      F1=menu, F4=winlist,\n",
                 "      PgUp/PgDn=scroll (locks when scrolled up),\n",
@@ -2042,14 +1970,7 @@ async fn handle_user_command(
                             // keep receiving messages. Channel/PM tabs are
                             // removed, and for channels we send PART.
                             let is_channel = tab.is_channel();
-                            let removed = ctx.app.close_or_hide_tab(i);
-                            // close_or_hide_tab may have switched the active
-                            // tab internally (if we hid the active server tab).
-                            // Sync ctx.active_tab_idx to match app.active_tab.
-                            ctx.active_tab_idx = ctx.app.active_tab_index();
-                            if ctx.active_tab_idx >= ctx.app.tab_count() {
-                                ctx.active_tab_idx = ctx.app.tab_count() - 1;
-                            }
+                            let removed = close_window(ctx, i);
                             // Only send PART for channel tabs that were
                             // actually removed (not hidden server tabs).
                             if removed && is_channel {
@@ -2080,20 +2001,8 @@ async fn handle_user_command(
                     }
                 }
             } else {
-                let count = ctx.app.tab_count();
-                let start = (ctx.active_tab_idx + 1) % count;
-                for offset in 0..count {
-                    let idx = (start + offset) % count;
-                    if let Some(tab) = ctx.app.tab_at(idx) {
-                        if tab.unread_count() > 0 {
-                            ctx.prev_tab_idx = ctx.active_tab_idx;
-                            ctx.app.switch_tab(idx);
-                            ctx.active_tab_idx = idx;
-                            ctx.scroll_offsets.insert(idx, 0);
-                            break;
-                        }
-                    }
-                }
+                let next = ctx.app.next_window();
+                show_window(ctx, next);
             }
         }
         Command::JumpBack => {
@@ -2321,6 +2230,7 @@ async fn handle_user_command(
                             count += 1;
                         } else if !line.starts_with('/') {
                             // Plain text — treat as a /say to current window
+                            if refuse_status_text(&mut ctx.app) { continue; }
                             let _ = dispatcher_cmd_tx.send(Command::Say { message: line.to_owned() }).await;
                             count += 1;
                         }
@@ -2407,11 +2317,7 @@ async fn handle_user_command(
                         if count > 1 {
                             // Server tabs are hidden, not removed.
                             let is_channel = tab.is_channel();
-                            let removed = ctx.app.close_or_hide_tab(i);
-                            ctx.active_tab_idx = ctx.app.active_tab_index();
-                            if ctx.active_tab_idx >= ctx.app.tab_count() {
-                                ctx.active_tab_idx = ctx.app.tab_count() - 1;
-                            }
+                            let removed = close_window(ctx, i);
                             if removed && is_channel {
                                 let part_target = tab_name.strip_prefix("IRC:")
                                     .or_else(|| tab_name.strip_prefix("Mtx:"))
@@ -2633,12 +2539,15 @@ async fn handle_user_command(
         // (status bars read ctx.app.nickname), then forward to the dispatcher
         // for the actual IRC NICK command.
         Command::Nick { new_nick } => {
-            let old_nick = ctx.app.nickname.clone();
-            ctx.app.nickname = new_nick.clone();
-            notify_engine.set_nick(new_nick);
-            let msg = ChatMessage::notice(ProtocolType::Irc, "Status",
-                &format!("Nick changed: {old_nick} -> {new_nick}"));
-            ctx.app.route_message(msg);
+            // Connected: the server confirms the change or refuses it.
+            if !ctx.connected_protocols.contains(&ProtocolType::Irc) {
+                let old_nick = ctx.app.nickname.clone();
+                ctx.app.nickname = new_nick.clone();
+                notify_engine.set_nick(new_nick);
+                let msg = ChatMessage::notice(ProtocolType::Irc, "Status",
+                    &format!("Nick changed: {old_nick} -> {new_nick}"));
+                ctx.app.route_message(msg);
+            }
             // Forward to dispatcher for the actual protocol NICK command.
             let _ = dispatcher_cmd_tx.send(cmd.clone()).await;
             plugin_manager.dispatch_hook(&HookEvent::PostCommand("nick"));
@@ -2653,6 +2562,7 @@ async fn handle_user_command(
         // deduplicated by is_own=true on the inbound path — the TUI doesn't
         // double-render because both messages land in the same tab with the
         // same sender/body, and the user perceives them as one entry.
+        Command::Me { .. } | Command::Say { .. } if refuse_status_text(&mut ctx.app) => {}
         Command::Me { body } => {
             let (tab_protocol, tab_id, nickname) = {
                 let tab = ctx.app.active_tab();
@@ -2729,7 +2639,8 @@ async fn handle_user_command(
 /// Set the terminal window title via OSC 0 escape sequence.
 fn set_terminal_title(title: &str) {
     // OSC 0: Set window title — works in xterm, tmux, most modern terminals.
-    print!("\x1b]0;{}\x07", title);
+    // Names come from the network: nothing in them may act on the terminal.
+    print!("\x1b]0;{}\x07", crate::core::format::strip(title));
     let _ = std::io::stdout().flush();
 }
 
@@ -2737,15 +2648,16 @@ fn set_terminal_title(title: &str) {
 fn compute_terminal_title(ctx: &AppContext) -> String {
     if let Some(tab) = ctx.app.tab_at(ctx.active_tab_idx) {
         let source = tab.id.split_once(':').map(|(_, s)| s).unwrap_or(&tab.id);
-        let unread = tab.unread_count();
+        let waiting = ctx.app.waiting_windows();
         let proto_label = tab.protocol.label();
         if tab.is_server {
             if ctx.connected_protocols.is_empty() {
                 return "nirc - offline".into();
             }
-            return format!("nirc - {} [{}]", proto_label, source);
+            let name = if tab.id == crate::core::app::STATUS_ID && !ctx.irc_server_hint.is_empty() { &ctx.irc_server_hint } else { source };
+            return format!("nirc - {} [{}]", proto_label, name);
         }
-        let unread_str = if unread > 0 { format!(" ({} unread)", unread) } else { String::new() };
+        let unread_str = if waiting > 0 { format!(" ({waiting} active)") } else { String::new() };
         format!("nirc - {} {}{}", proto_label, source, unread_str)
     } else {
         "nirc - offline".into()
@@ -2784,34 +2696,45 @@ fn shellexpand_path(path: &str) -> String {
     path.to_owned()
 }
 
-/// Determine which (protocol, source) pair global notices should be routed to.
-///
-/// If the user is currently on a per-network server tab (e.g. "IRC:libera"),
-/// route the notice there. Otherwise, if any server tab exists, route to the
-/// first one. If no server tab exists at all (e.g. pre-connect), fall back to
-/// the global "Status" console.
-///
-/// Notices go through this helper so they follow the user's context
-/// instead of always landing on the IRC Status tab.
-fn status_target(ctx: &AppContext) -> (ProtocolType, String) {
-    // Prefer the active tab if it's a server tab.
-    if let Some(tab) = ctx.app.tab_at(ctx.active_tab_idx) {
-        if tab.is_server {
-            let source = tab.id.split_once(':').map(|(_, s)| s).unwrap_or(&tab.id);
-            return (tab.protocol, source.to_owned());
-        }
+/// Show window `idx`, following new messages.
+fn show_window(ctx: &mut AppContext, idx: usize) {
+    if idx == ctx.active_tab_idx { return; }
+    ctx.prev_tab_idx = ctx.active_tab_idx;
+    ctx.app.switch_tab(idx);
+    ctx.active_tab_idx = idx;
+    ctx.scroll_offsets.insert(idx, 0);
+    bump_winlist(&mut ctx.winlist_show_time, &ctx.winlist_vis);
+}
+
+/// Close window `idx`, or hide it if it belongs to a connection. Returns
+/// whether it was closed; the windows after it then move up by one.
+fn close_window(ctx: &mut AppContext, idx: usize) -> bool {
+    let closed = ctx.app.close_or_hide_tab(idx);
+    if closed {
+        let moved = |i: usize| if i > idx { i - 1 } else { i };
+        ctx.scroll_offsets = ctx.scroll_offsets.drain().filter(|(i, _)| *i != idx).map(|(i, v)| (moved(i), v)).collect();
+        ctx.prev_tab_idx = moved(ctx.prev_tab_idx).min(ctx.app.tab_count() - 1);
     }
-    // Fallback: first server tab that isn't the global Status console.
-    for i in 0..ctx.app.tab_count() {
-        if let Some(tab) = ctx.app.tab_at(i) {
-            if tab.is_server && tab.id != "IRC:Status" {
-                let source = tab.id.split_once(':').map(|(_, s)| s).unwrap_or(&tab.id);
-                return (tab.protocol, source.to_owned());
-            }
-        }
-    }
-    // Final fallback: the global Status console.
-    (ProtocolType::Irc, "Status".to_owned())
+    ctx.active_tab_idx = ctx.app.active_tab_index();
+    closed
+}
+
+/// Text typed in the Status window has no one to go to. Say so, and report
+/// whether that was the case.
+fn refuse_status_text(app: &mut App) -> bool {
+    if app.active_tab().id != crate::core::app::STATUS_ID { return false; }
+    app.route_message(ChatMessage::notice(ProtocolType::Irc, "Status",
+        "Not sent: this is the Status window. Use /msg <nick> <text>, or change to a channel (Ctrl-N)."));
+    true
+}
+
+/// Saved history that is not a conversation: server messages of the networks
+/// in the config, or windows without a name. Not opened again at startup.
+fn is_connection_history(config: &config::NaimConfig, protocol: ProtocolType, source: &str) -> bool {
+    matches!(source, "" | "*")
+        || (protocol == ProtocolType::Irc && source.eq_ignore_ascii_case(&config.global.nickname))
+        || (!crate::core::app::is_chat_room(protocol)
+            && config.servers.iter().any(|e| e.protocol == protocol && (e.name == source || e.address == source)))
 }
 
 /// Apply a freshly-loaded `NaimConfig` to the application context.

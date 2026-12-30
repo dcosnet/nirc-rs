@@ -280,6 +280,8 @@ pub struct IrcConfig {
     pub network_name: String,
     pub port: u16,
     pub nickname: String,
+    /// The nickname the user interface shows before the server confirms one.
+    pub ui_nick: String,
     pub username: Option<String>,
     pub realname: Option<String>,
     pub password: Option<String>,
@@ -491,8 +493,6 @@ struct ConnState {
     acked_caps: Vec<String>,
     isupport_started: bool,
     isupport_dumped: bool,
-    /// Backoff for the outer reconnect loop; reset to 2s on 001.
-    backoff: Duration,
     /// Shared flag: when false, suppress JOIN/PART/QUIT/KICK notices.
     show_join_quit: Arc<AtomicBool>,
     /// User mode tracking — tracks which user modes are set.
@@ -559,56 +559,175 @@ const WANTED_CAPS: &[&str] = &[
     "chathistory",         // server-side channel history replay
 ];
 
-pub async fn run_irc(config: IrcConfig, mut cmd_rx: mpsc::Receiver<IrcCommand>) -> anyhow::Result<()> {
-    let auto_reconnect = config.auto_reconnect;
-    let mut backoff = Duration::from_secs(2);
+/// What outlives a single connection.
+struct Session {
+    /// Nickname to ask for; the one in use can differ while it is taken.
+    wanted_nick: String,
+    /// Nickname the user interface knows.
+    shown_nick: String,
+    /// Channels to join after registration, as "#name" or "#name key".
+    channels: Vec<String>,
+    /// Keys given with `/join`, by lower-case channel name.
+    keys: HashMap<String, String>,
+    /// The current connection got as far as the welcome message.
+    registered: bool,
+}
 
-    loop {
-        let outcome = run_one_connection(&config, &mut cmd_rx, backoff).await;
-        match outcome {
-            ConnOutcome::CleanExit => return Ok(()),
-            ConnOutcome::Disconnected => {
-                if !auto_reconnect {
-                    return Ok(());
-                }
-                let _ = config.tx.send(ChatMessage::notice(
-                    ProtocolType::Irc,
-                    &config.network_name,
-                    &format!("Disconnected, reconnecting in {}s...", backoff.as_secs()),
-                )).await;
-                warn!(server = %config.server, backoff = ?backoff, "IRC disconnected, will reconnect");
-                sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_secs(60));
-            }
-            ConnOutcome::Error(e) => {
-                if !auto_reconnect {
-                    return Err(e);
-                }
-                let _ = config.tx.send(ChatMessage::error(
-                    ProtocolType::Irc,
-                    &config.network_name,
-                    &format!("Connection error: {e}; reconnecting in {}s...", backoff.as_secs()),
-                )).await;
-                warn!(server = %config.server, error = %e, backoff = ?backoff, "IRC connection error, will reconnect");
-                sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_secs(60));
+impl Session {
+    fn new(config: &IrcConfig) -> Self {
+        Self {
+            wanted_nick: config.nickname.clone(),
+            shown_nick: config.ui_nick.clone(),
+            channels: config.channels.clone(),
+            keys: HashMap::new(),
+            registered: false,
+        }
+    }
+    /// Remember the keys of a `/join #a,#b key-a,key-b`.
+    fn note_keys(&mut self, spec: &str) {
+        let mut words = spec.split_whitespace();
+        let names = words.next().unwrap_or("").split(',');
+        for (name, key) in names.zip(words.next().unwrap_or("").split(',')) {
+            if !key.is_empty() { self.keys.insert(name.to_lowercase(), key.to_owned()); }
+        }
+    }
+    fn add_channels(&mut self, spec: &str) {
+        self.note_keys(spec);
+        for name in spec.split_whitespace().next().unwrap_or("").split(',').filter(|n| !n.is_empty()) {
+            self.drop_channel(name);
+            let entry = match self.keys.get(&name.to_lowercase()) {
+                Some(key) => format!("{name} {key}"),
+                None => name.to_owned(),
+            };
+            self.channels.push(entry);
+        }
+    }
+    fn drop_channel(&mut self, name: &str) {
+        self.channels.retain(|c| !c.split(' ').next().unwrap_or("").eq_ignore_ascii_case(name));
+    }
+    /// JOIN lines for all channels: those without a key share lines.
+    fn join_lines(&self) -> Vec<String> {
+        let mut lines: Vec<String> = Vec::new();
+        let mut open = false;
+        for ch in self.channels.iter().filter(|c| !c.contains(' ')) {
+            match lines.last_mut() {
+                Some(l) if open && l.len() + ch.len() < 400 => { l.push(','); l.push_str(ch); }
+                _ => { lines.push(format!("JOIN {ch}")); open = true; }
             }
         }
+        lines.extend(self.channels.iter().filter(|c| c.contains(' ')).map(|c| format!("JOIN {c}")));
+        lines
+    }
+}
+
+/// Another nickname to try when `wanted` is taken.
+fn alternative_nick(wanted: &str, attempt: usize) -> String {
+    match attempt {
+        1 | 2 => format!("{wanted}{}", "_".repeat(attempt)),
+        // Servers cut long names, which would give the taken one again.
+        _ => format!("{}_{attempt}", wanted.chars().take(6).collect::<String>()),
+    }
+}
+
+/// Split `body` so that each part, with the prefix other people receive in
+/// front of it, fits an IRC line (512 bytes). Breaks at a space if possible.
+fn split_body<'a>(body: &'a str, nick: &str, target: &str, extra: usize) -> Vec<&'a str> {
+    // ":nick!user@host PRIVMSG target :" and the line end; user and host at
+    // their usual maximum.
+    let overhead = 1 + nick.len() + 1 + 11 + 1 + 63 + 9 + target.len() + 2 + 2 + extra;
+    let max = 512usize.saturating_sub(overhead).max(80);
+    let mut parts = Vec::new();
+    let mut rest = body;
+    while rest.len() > max {
+        let mut end = max;
+        while !rest.is_char_boundary(end) { end -= 1; }
+        let cut = rest[..end].rfind(' ').filter(|i| *i > end / 2).map_or(end, |i| i + 1);
+        parts.push(&rest[..cut]);
+        rest = &rest[cut..];
+    }
+    parts.push(rest);
+    parts
+}
+
+/// Wait for `work` while there is no connection. Channels and nickname
+/// changes are kept for later, anything else is answered with an error
+/// instead of being sent at some later time. `None` when the user quits.
+async fn while_offline<F: std::future::Future>(
+    work: F,
+    config: &IrcConfig,
+    session: &mut Session,
+    cmd_rx: &mut mpsc::Receiver<IrcCommand>,
+) -> Option<F::Output> {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            done = &mut work => return Some(done),
+            cmd = cmd_rx.recv() => {
+                let target = match cmd {
+                    None | Some(IrcCommand::Quit(_)) => return None,
+                    Some(IrcCommand::Join(ch)) => { session.add_channels(&ch); continue; }
+                    Some(IrcCommand::Part(ch)) => { session.drop_channel(&ch.unwrap_or_default()); continue; }
+                    Some(IrcCommand::Nick { new_nick }) => { session.wanted_nick = new_nick; continue; }
+                    Some(IrcCommand::Msg { target, .. } | IrcCommand::Me { target, .. }) => target,
+                    Some(_) => config.network_name.clone(),
+                };
+                let _ = config.tx.send(ChatMessage::error(
+                    ProtocolType::Irc, &target,
+                    &format!("Not sent: no connection to {}", config.network_name),
+                )).await;
+            }
+        }
+    }
+}
+
+pub async fn run_irc(config: IrcConfig, mut cmd_rx: mpsc::Receiver<IrcCommand>) -> anyhow::Result<()> {
+    let first_backoff = Duration::from_secs(2);
+    let mut backoff = first_backoff;
+    let mut session = Session::new(&config);
+
+    loop {
+        session.registered = false;
+        let outcome = run_one_connection(&config, &mut session, &mut cmd_rx).await;
+        if session.registered { backoff = first_backoff; }
+        let msg = match outcome {
+            ConnOutcome::CleanExit => return Ok(()),
+            ConnOutcome::Disconnected if !config.auto_reconnect => return Ok(()),
+            ConnOutcome::Error(e) if !config.auto_reconnect => return Err(e),
+            ConnOutcome::Disconnected => {
+                warn!(server = %config.server, ?backoff, "IRC disconnected, will reconnect");
+                ChatMessage::notice(ProtocolType::Irc, &config.network_name,
+                    &format!("Disconnected, reconnecting in {}s...", backoff.as_secs()))
+            }
+            ConnOutcome::Error(e) => {
+                warn!(server = %config.server, error = %e, ?backoff, "IRC connection error, will reconnect");
+                ChatMessage::error(ProtocolType::Irc, &config.network_name,
+                    &format!("Connection error: {e}; reconnecting in {}s...", backoff.as_secs()))
+            }
+        };
+        let _ = config.tx.send(msg).await;
+        if while_offline(sleep(backoff), &config, &mut session, &mut cmd_rx).await.is_none() {
+            return Ok(());
+        }
+        backoff = (backoff * 2).min(Duration::from_secs(60));
     }
 }
 
 /// Run one full connection: connect → CAP/SASL → register → message loop.
 async fn run_one_connection(
     config: &IrcConfig,
+    session: &mut Session,
     cmd_rx: &mut mpsc::Receiver<IrcCommand>,
-    initial_backoff: Duration,
 ) -> ConnOutcome {
+    const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
     let addr = format!("{}:{}", config.server, config.port);
     info!(%addr, %config.nickname, "Connecting to IRC");
 
-    let tcp = match TcpStream::connect(&addr).await {
-        Ok(s) => s,
-        Err(e) => return ConnOutcome::Error(anyhow::anyhow!("connect {addr}: {e}")),
+    let connect = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr));
+    let tcp = match while_offline(connect, config, session, cmd_rx).await {
+        None => return ConnOutcome::CleanExit,
+        Some(Err(_)) => return ConnOutcome::Error(anyhow::anyhow!("connect {addr}: no answer in 30s")),
+        Some(Ok(Ok(s))) => s,
+        Some(Ok(Err(e))) => return ConnOutcome::Error(anyhow::anyhow!("connect {addr}: {e}")),
     };
     info!("Connected to {}", addr);
     let local_v4 = match tcp.local_addr().map(|a| a.ip()) {
@@ -617,12 +736,15 @@ async fn run_one_connection(
     };
 
     if config.use_tls {
-        match setup_tls(tcp, &config.server, config).await {
-            Ok(tls) => run_connection_loop(tls, config, cmd_rx, initial_backoff, local_v4).await,
-            Err(e) => ConnOutcome::Error(e),
+        let handshake = tokio::time::timeout(CONNECT_TIMEOUT, setup_tls(tcp, &config.server, config));
+        match while_offline(handshake, config, session, cmd_rx).await {
+            None => ConnOutcome::CleanExit,
+            Some(Err(_)) => ConnOutcome::Error(anyhow::anyhow!("TLS handshake to {}: no answer in 30s", config.server)),
+            Some(Ok(Ok(tls))) => run_connection_loop(tls, config, session, cmd_rx, local_v4).await,
+            Some(Ok(Err(e))) => ConnOutcome::Error(e),
         }
     } else {
-        run_connection_loop(tcp, config, cmd_rx, initial_backoff, local_v4).await
+        run_connection_loop(tcp, config, session, cmd_rx, local_v4).await
     }
 }
 
@@ -736,8 +858,8 @@ fn load_combined_pem(path: &str) -> anyhow::Result<(
 async fn run_connection_loop<S>(
     stream: S,
     config: &IrcConfig,
+    session: &mut Session,
     cmd_rx: &mut mpsc::Receiver<IrcCommand>,
-    initial_backoff: Duration,
     local_v4: Option<Ipv4Addr>,
 ) -> ConnOutcome
 where
@@ -795,7 +917,7 @@ where
     let real = config.realname.as_deref().unwrap_or("nirc-rs user");
     // NICK + USER registration.
     if let Err(e) = writer
-        .write_all(format!("NICK {}\r\n", config.nickname).as_bytes())
+        .write_all(format!("NICK {}\r\n", session.wanted_nick).as_bytes())
         .await
     {
         return ConnOutcome::Error(anyhow::anyhow!("NICK write: {e}"));
@@ -813,12 +935,11 @@ where
 
     let mut state = ConnState {
         joined_initial: false,
-        current_nick: config.nickname.clone(),
+        current_nick: session.wanted_nick.clone(),
         caps: IrcServerCaps::default(),
         acked_caps,
         isupport_started: false,
         isupport_dumped: false,
-        backoff: initial_backoff,
         show_join_quit: config.show_join_quit.clone(),
         user_modes: HashSet::new(),
         monitored_nicks: HashSet::new(),
@@ -834,6 +955,7 @@ where
     // Bytes of the line being received. A line can arrive in parts with other
     // events in between, so it is only cleared once the line is complete.
     let mut raw_line: Vec<u8> = Vec::new();
+    let mut nick_attempts = 0;
     // Keepalive state: track when we last received data from the server.
     let mut last_data = std::time::Instant::now();
     // ping_sent is tracked implicitly via ping_deadline: Some(...) means a PING is outstanding.
@@ -928,12 +1050,50 @@ where
                                 let _ = writer.flush().await;
                             }
 
-                            // After registration completes, join initial channels and reset backoff.
-                            if !was_initial && state.joined_initial {
-                                for ch in &config.channels {
-                                    irc_write(&mut writer, &config.tx, &config.network_name, &format!("JOIN {}\r\n", ch), "AUTO-JOIN").await;
+                            let first = |t: &Option<&str>| params.first().copied().or(*t).unwrap_or("").to_owned();
+                            let sender = extract_nick(parsed.1);
+                            let mine = state.caps.nick_eq(sender, &state.current_nick);
+                            let mut send: Vec<String> = Vec::new();
+                            match command {
+                                // Our name is taken, often by our own lost
+                                // connection: register under another one.
+                                "433" | "436" | "437" if !state.joined_initial => {
+                                    nick_attempts += 1;
+                                    if nick_attempts <= 5 {
+                                        state.current_nick = alternative_nick(&session.wanted_nick, nick_attempts);
+                                        send.push(format!("NICK {}", state.current_nick));
+                                    }
                                 }
-                                state.backoff = Duration::from_secs(2);
+                                "432" | "433" | "436" | "437" if state.joined_initial => {
+                                    session.wanted_nick.clone_from(&state.current_nick);
+                                }
+                                "JOIN" if mine => session.add_channels(&first(&trailing)),
+                                "PART" if mine => session.drop_channel(&first(&trailing)),
+                                "KICK" if params.get(1).is_some_and(|v| state.caps.nick_eq(v, &state.current_nick)) => {
+                                    session.drop_channel(&first(&None));
+                                }
+                                "NICK" if mine => session.shown_nick.clone_from(&state.current_nick),
+                                // The name we want just became free.
+                                "QUIT" | "NICK" if state.joined_initial && state.caps.nick_eq(sender, &session.wanted_nick) => {
+                                    send.push(format!("NICK {}", session.wanted_nick));
+                                }
+                                _ => {}
+                            }
+
+                            // Registration is complete: join the channels.
+                            if !was_initial && state.joined_initial {
+                                session.registered = true;
+                                if session.shown_nick != state.current_nick {
+                                    session.shown_nick.clone_from(&state.current_nick);
+                                    let _ = config.tx.send(ChatMessage::notice(
+                                        ProtocolType::Irc, &config.network_name,
+                                        &format!("You are now known as {}", state.current_nick),
+                                    )).await;
+                                }
+                                send.extend(session.join_lines());
+                            }
+                            for line in send {
+                                irc_write(&mut writer, &config.tx, &config.network_name, &format!("{line}\r\n"), &line).await;
                             }
 
                             // If ISUPPORT is fully received, emit a one-shot summary.
@@ -956,7 +1116,7 @@ where
                             // can see something went wrong, instead of silently
                             // dropping it. Truncate to 200 chars to avoid
                             // flooding the buffer on a hostile server.
-                            let truncated = if line.len() > 200 { &line[..200] } else { line };
+                            let truncated: String = line.chars().take(200).collect();
                             let _ = config.tx.send(ChatMessage::notice(
                                 ProtocolType::Irc,
                                 &config.network_name,
@@ -1016,13 +1176,20 @@ where
                         return ConnOutcome::CleanExit;
                     }
                     Some(cmd) => {
+                        match &cmd {
+                            IrcCommand::Join(spec) => session.note_keys(spec),
+                            IrcCommand::Nick { new_nick } => session.wanted_nick.clone_from(new_nick),
+                            _ => {}
+                        }
                         handle_command(cmd, &mut writer, &mut state, &config.tx, &config.network_name).await;
                         // Any outbound command counts as activity (resets keepalive).
                         last_data = std::time::Instant::now();
                     }
                     None => {
-                        warn!("cmd_rx channel closed unexpectedly — treating as disconnect");
-                        return ConnOutcome::Disconnected;
+                        // Nobody is left to use this connection.
+                        let _ = writer.write_all(b"QUIT\r\n").await;
+                        let _ = writer.flush().await;
+                        return ConnOutcome::CleanExit;
                     }
                 }
             }
@@ -1356,14 +1523,18 @@ async fn handle_command<W: AsyncWrite + Unpin>(
                 return;
             }
             for chunk in targets.chunks(max_targets) {
-                let chunk_str = chunk.join(",");
-                if !irc_write(writer, tx, server, &format!("PRIVMSG {} :{}\r\n", chunk_str, body), "PRIVMSG").await {
-                    break;
+                let to = chunk.join(",");
+                for part in split_body(&body, &state.current_nick, &to, 0) {
+                    if !irc_write(writer, tx, server, &format!("PRIVMSG {to} :{part}\r\n"), "PRIVMSG").await {
+                        return;
+                    }
                 }
             }
         }
         IrcCommand::Me { target, body } => {
-            irc_write(writer, tx, server, &format!("PRIVMSG {} :\x01ACTION {}\x01\r\n", target, body), "ACTION").await;
+            for part in split_body(&body, &state.current_nick, &target, 9) {
+                irc_write(writer, tx, server, &format!("PRIVMSG {target} :\x01ACTION {part}\x01\r\n"), "ACTION").await;
+            }
         }
         IrcCommand::Names(ch) => {
             let ch = ch.unwrap_or_default();
@@ -1441,7 +1612,7 @@ async fn handle_command<W: AsyncWrite + Unpin>(
         IrcCommand::Nick { new_nick } => {
             let _ = writer.write_all(format!("NICK {}\r\n", new_nick).as_bytes()).await;
             let _ = writer.flush().await;
-            state.current_nick = new_nick;
+            // current_nick changes when the server confirms it.
         }
         IrcCommand::Away { message } => {
             match message {
@@ -1739,6 +1910,8 @@ async fn handle_irc_message(
     let sender = extract_nick(prefix);
     let nickname = state.current_nick.as_str();
     let source = params.first().copied().unwrap_or("");
+    // Addressed to us, not to a channel. "*" is our name before registration.
+    let to_me = source == "*" || state.caps.nick_eq(source, nickname);
 
     debug!(%command, %prefix, "IRC msg");
 
@@ -1754,13 +1927,18 @@ async fn handle_irc_message(
 
     match command {
         "PRIVMSG" => {
-            let target = source;
+            // Probes and file offers sent to us are shown with the network's
+            // messages, conversation in the sender's window.
+            let target = if to_me { server } else { source };
+            let is_own = state.caps.nick_eq(sender, nickname);
+            let private = to_me && !is_own;
+            let talk = if private { sender } else { source };
             let body = trailing.unwrap_or("").to_string();
             if body.starts_with('\x01') && body.ends_with('\x01') {
                 let inner = body.trim_start_matches('\x01').trim_end_matches('\x01');
                 // CTCP ACTION is handled as an action message.
                 if let Some(action_text) = inner.strip_prefix("ACTION ") {
-                    let _ = tx.send(ChatMessage::action(ProtocolType::Irc, target, sender, action_text, state.caps.nick_eq(sender, nickname)).with_timestamp(msg_timestamp).with_remote_ts_if(has_server_time)).await;
+                    let _ = tx.send(ChatMessage::action(ProtocolType::Irc, talk, sender, action_text, is_own).with_timestamp(msg_timestamp).with_remote_ts_if(has_server_time)).await;
                     return;
                 }
                 // CTCP requests (VERSION, PING, etc.) from other users.
@@ -1773,7 +1951,6 @@ async fn handle_irc_message(
                 // (e.g. when the user runs `/ctcp mynick VERSION` to test).
                 // The previous code skipped the entire block when `is_own`
                 // was true, which made self-targeted CTCP queries invisible.
-                let is_own = state.caps.nick_eq(sender, nickname);
                 if !is_own {
                     let upper = inner.to_ascii_uppercase();
                     // DCC SEND — incoming file transfer offer.
@@ -1804,8 +1981,6 @@ async fn handle_irc_message(
                 let is_dcc = !is_ctcp_probe(inner);
                 if !is_dcc {
                     // Alert goes to the active tab + the source tab.
-                    // Source = target (the nick/channel the CTCP was sent
-                    // to, which is usually our own nick for a direct probe).
                     let alert_body = format!("CTCP {} from {}", inner, sender);
                     let _ = tx.send(ChatMessage::alert(
                         ProtocolType::Irc, target, sender, &alert_body,
@@ -1820,12 +1995,11 @@ async fn handle_irc_message(
                 }
                 return;
             }
-            let kind = MessageKind::Text;
-            let is_own = state.caps.nick_eq(sender, nickname);
-            let _ = tx.send(ChatMessage { id: ChatMessage::new_id(), protocol: ProtocolType::Irc, kind, source: target.to_owned(), sender: sender.to_owned(), body, timestamp: msg_timestamp, is_own, remote_ts: has_server_time }).await;
+            let kind = if private { MessageKind::Private } else { MessageKind::Text };
+            let _ = tx.send(ChatMessage { id: ChatMessage::new_id(), protocol: ProtocolType::Irc, kind, source: talk.to_owned(), sender: sender.to_owned(), body, timestamp: msg_timestamp, is_own, remote_ts: has_server_time }).await;
         }
         "NOTICE" => {
-            let target = source;
+            let target = if to_me { server } else { source };
             let text = trailing.unwrap_or("");
             // Whois-notification detection. Many IRCds (UnrealIRCd, Bahamut,
             // InspIRCd) and bouncers (ZNC's whois_reply module) send a NOTICE
@@ -1849,15 +2023,19 @@ async fn handle_irc_message(
                 )).await;
                 return;
             }
-            let _ = tx.send(ChatMessage::notice(ProtocolType::Irc, target, text)).await;
+            let mut msg = ChatMessage::notice(ProtocolType::Irc, target, text).with_timestamp(msg_timestamp).with_remote_ts_if(has_server_time);
+            msg.sender = sender.to_owned();
+            let _ = tx.send(msg).await;
         }
         "JOIN" => {
             // extended-join: JOIN #channel account :realname
-            if !state.show_join_quit.load(Ordering::Relaxed) {
+            let is_self = state.caps.nick_eq(sender, nickname);
+            if !state.show_join_quit.load(Ordering::Relaxed) && !is_self {
                 return;
             }
             let extended = state.acked_caps.iter().any(|c| c.eq_ignore_ascii_case("extended-join"));
-            let ch = source;
+            // Some servers send the channel as the last parameter: JOIN :#chan
+            let ch = if source.is_empty() { trailing.unwrap_or("") } else { source };
             if extended && params.len() >= 2 {
                 let account = params[1];
                 let notice = if state.caps.nick_eq(sender, nickname) {
@@ -1874,8 +2052,7 @@ async fn handle_irc_message(
             }
         }
         "PART" => {
-            let ch = source;
-            let reason = trailing.unwrap_or("");
+            let (ch, reason) = if source.is_empty() { (trailing.unwrap_or(""), "") } else { (source, trailing.unwrap_or("")) };
             let is_self = state.caps.nick_eq(sender, nickname);
             if !state.show_join_quit.load(Ordering::Relaxed) && !is_self {
                 return;
@@ -1913,7 +2090,7 @@ async fn handle_irc_message(
                 return;
             }
             let reason = trailing.unwrap_or("");
-            let _ = tx.send(ChatMessage::notice(ProtocolType::Irc, source, &format!("{sender} quit: {reason}"))).await;
+            let _ = tx.send(ChatMessage::notice(ProtocolType::Irc, server, &format!("{sender} quit: {reason}"))).await;
         }
         "TOPIC" => {
             let ch = source;
@@ -1922,22 +2099,17 @@ async fn handle_irc_message(
         }
         "MODE" => {
             let target = source;
-            if params.len() >= 2 {
-                let modes_str = params[1];
-                let mode_params: Vec<&str> = params[2..].to_vec();
-                let formatted = format_mode_change(target, modes_str, &mode_params);
-                let _ = tx.send(ChatMessage::notice(ProtocolType::Irc, target, &formatted)).await;
+            let window = if to_me { server } else { target };
+            // The modes can be the last parameter: MODE nick :+i
+            let mut args: Vec<&str> = params.iter().skip(1).copied().collect();
+            args.extend(trailing.filter(|t| !t.is_empty()));
+            if let Some((modes_str, mode_params)) = args.split_first() {
+                let formatted = format_mode_change(target, modes_str, mode_params);
+                let _ = tx.send(ChatMessage::notice(ProtocolType::Irc, window, &formatted)).await;
                 // Track user modes if the mode change is for us.
                 if state.caps.nick_eq(target, nickname) {
                     apply_user_modes(&mut state.user_modes, modes_str);
                 }
-            } else {
-                let modes_str = if !params.is_empty() {
-                    params[1..].join(" ")
-                } else {
-                    String::new()
-                };
-                let _ = tx.send(ChatMessage::notice(ProtocolType::Irc, target, &format!("Mode: {modes_str}"))).await;
             }
         }
         "NICK" => {
@@ -2037,6 +2209,8 @@ async fn handle_irc_message(
         // here printed `* <sender> sent a tagmsg` for every TAGMSG, which
         // spammed the channel every time someone's client sent typing
         // indicators or a reaction — exactly the noise users were reporting.
+        // Bookkeeping around other messages.
+        "BATCH" | "CAP" => {}
         "TAGMSG" => {
             debug!(%sender, tags = ?tags, "TAGMSG received");
             // Try to render a recognized tag. If none is recognized, the
@@ -2059,6 +2233,10 @@ async fn handle_irc_message(
                 };
                 match code {
                     1 => {
+                        // The name the server registered us under.
+                        if let Some(nick) = params.first().filter(|n| **n != "*") {
+                            state.current_nick = (*nick).to_owned();
+                        }
                         let _ = tx.send(ChatMessage::notice(ProtocolType::Irc, server, &display)).await;
                         if !state.joined_initial {
                             state.joined_initial = true;
@@ -2456,6 +2634,107 @@ mod tests {
 
     // === Existing tests (kept as-is) ===
     #[test] fn parse_privmsg() { let (_tags, p, c, params, t) = parse_irc_message(":nick!user@host PRIVMSG #test :hello world").unwrap(); assert!(_tags.is_empty()); assert_eq!(p, "nick!user@host"); assert_eq!(c, "PRIVMSG"); assert_eq!(params, vec!["#test"]); assert_eq!(t, Some("hello world")); }
+    #[test] fn long_messages_are_split_at_spaces() {
+        let body = format!("{}{}", "word ".repeat(300), "\u{2588}".repeat(400));
+        let parts = split_body(&body, "nick", "#chan", 0);
+        assert!(parts.len() > 4 && parts.iter().all(|p| p.len() <= 420));
+        assert_eq!(parts.concat(), body);
+        assert!(parts[0].ends_with(' '));
+        assert_eq!(split_body("hi", "nick", "#chan", 0), ["hi"]);
+        assert_eq!(split_body("", "nick", "#chan", 0), [""]);
+    }
+    fn test_config(port: u16, tx: mpsc::Sender<ChatMessage>) -> IrcConfig {
+        IrcConfig {
+            server: "127.0.0.1".into(), network_name: "net".into(), port, nickname: "me".into(), ui_nick: "me".into(),
+            username: None, realname: None, password: None, use_tls: false,
+            channels: vec!["#conf".into(), "#key secret".into()], tx,
+            client_cert: None, client_key: None, sasl_mechanism: None, sasl_username: None, sasl_password: None,
+            sasl_client_cert: None, auto_reconnect: true, transfer_tx: None, dcc_ip: None,
+            show_join_quit: Arc::new(AtomicBool::new(true)),
+        }
+    }
+    /// Read lines from the client until one starts with `want`.
+    async fn expect(r: &mut (impl tokio::io::AsyncBufRead + Unpin), want: &str) -> String {
+        loop {
+            let mut l = String::new();
+            let n = tokio::time::timeout(Duration::from_secs(10), r.read_line(&mut l)).await
+                .unwrap_or_else(|_| panic!("no {want:?} from the client")).unwrap();
+            assert!(n > 0, "closed while waiting for {want:?}");
+            if l.starts_with(want) { return l.trim_end().to_owned(); }
+        }
+    }
+    /// The next message whose body contains `want`.
+    async fn shown(rx: &mut mpsc::Receiver<ChatMessage>, want: &str) -> ChatMessage {
+        loop {
+            let m = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await
+                .unwrap_or_else(|_| panic!("{want:?} never shown")).unwrap();
+            if m.body.contains(want) { return m; }
+        }
+    }
+    /// A whole session against a small server: the nickname is taken, the
+    /// connection drops, channels come back, nothing is lost silently.
+    #[tokio::test] async fn session_survives_a_lost_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (tx, mut rx) = mpsc::channel(256);
+        let (cmd, cmd_rx) = mpsc::channel(16);
+        let task = tokio::spawn(run_irc(test_config(listener.local_addr().unwrap().port(), tx), cmd_rx));
+
+        let (sock, _) = listener.accept().await.unwrap();
+        let (r, mut w) = sock.into_split();
+        let mut r = BufReader::new(r);
+        expect(&mut r, "CAP LS").await;
+        w.write_all(b":s CAP * LS :\r\n").await.unwrap();
+        assert_eq!(expect(&mut r, "NICK").await, "NICK me");
+        w.write_all(b":s 433 * me :in use\r\n").await.unwrap();
+        assert_eq!(expect(&mut r, "NICK").await, "NICK me_");
+        w.write_all(b":s 001 me_ :Welcome\r\n").await.unwrap();
+        shown(&mut rx, "You are now known as me_").await;
+        assert_eq!(expect(&mut r, "JOIN").await, "JOIN #conf");
+        assert_eq!(expect(&mut r, "JOIN").await, "JOIN #key secret");
+
+        // Joined by hand, with a key; one server form puts it last.
+        cmd.send(IrcCommand::Join("#hand pw".into())).await.unwrap();
+        expect(&mut r, "JOIN #hand pw").await;
+        w.write_all(b":me_!u@h JOIN :#hand\r\n:me_!u@h JOIN #conf\r\n:me_!u@h PART #conf\r\n").await.unwrap();
+        assert_eq!(shown(&mut rx, "You joined #hand").await.source, "#hand");
+
+        // A private message belongs to its sender, a notice to the network.
+        w.write_all(b":al!u@h PRIVMSG me_ :psst\r\n:NickServ!s@s NOTICE me_ :hello\r\n:al!u@h QUIT :bye\r\n").await.unwrap();
+        let pm = shown(&mut rx, "psst").await;
+        assert!(pm.kind == MessageKind::Private && pm.source == "al");
+        let n = shown(&mut rx, "hello").await;
+        assert_eq!((n.source.as_str(), n.sender.as_str()), ("net", "NickServ"));
+        assert_eq!(shown(&mut rx, "al quit").await.source, "net");
+
+        // The wanted name becomes free; a refused change keeps the name.
+        w.write_all(b":me!u@h QUIT :ghost\r\n").await.unwrap();
+        assert_eq!(expect(&mut r, "NICK").await, "NICK me");
+        w.write_all(b":me_!u@h NICK :me\r\n").await.unwrap();
+        shown(&mut rx, "You are now known as me").await;
+        cmd.send(IrcCommand::Nick { new_nick: "taken".into() }).await.unwrap();
+        expect(&mut r, "NICK taken").await;
+        w.write_all(b":s 433 me taken :in use\r\n:al!u@h PRIVMSG me :still me\r\n").await.unwrap();
+        assert_eq!(shown(&mut rx, "still me").await.source, "al");
+
+        drop((r, w));
+        shown(&mut rx, "reconnecting in 2s").await;
+        cmd.send(IrcCommand::Msg { target: "#hand".into(), body: "lost?".into() }).await.unwrap();
+        assert_eq!(shown(&mut rx, "Not sent").await.source, "#hand");
+
+        let (sock, _) = listener.accept().await.unwrap();
+        let (r, mut w) = sock.into_split();
+        let mut r = BufReader::new(r);
+        expect(&mut r, "CAP LS").await;
+        w.write_all(b":s CAP * LS :\r\n").await.unwrap();
+        assert_eq!(expect(&mut r, "NICK").await, "NICK me");
+        w.write_all(b":s 001 me :Welcome\r\n").await.unwrap();
+        // #conf was left, #hand and its key are remembered.
+        assert_eq!(expect(&mut r, "JOIN").await, "JOIN #key secret");
+        assert_eq!(expect(&mut r, "JOIN").await, "JOIN #hand pw");
+        cmd.send(IrcCommand::Quit(Some("done".into()))).await.unwrap();
+        assert_eq!(expect(&mut r, "QUIT").await, "QUIT :done");
+        assert!(task.await.unwrap().is_ok());
+    }
     #[test] fn message_keeps_its_spaces() {
         let (_, _, _, _, t) = parse_irc_message(":n!u@h PRIVMSG #ch :  /\\  \x0f  \r\n").unwrap();
         assert_eq!(t, Some("  /\\  \x0f  "));

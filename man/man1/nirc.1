@@ -1,7 +1,7 @@
 .\" nirc-rs
 .\" Copyright (C) 2025-2026 Jeremy Anderson
 .\" SPDX-License-Identifier: GPL-3.0-or-later
-.TH NIRC 1 "2026-12-30" "nirc-rs 0.13.0" "User Commands"
+.TH NIRC 1 "2026-12-30" "nirc-rs 0.14.0" "User Commands"
 .SH NAME
 nirc-rs \- multi-protocol terminal chat client (IRC, Matrix, ADC/DC++, Discord, Stoat, DCTS)
 .SH SYNOPSIS
@@ -54,13 +54,14 @@ Complete a nick or command; on an empty line, next or previous window.
 Previous / next window.
 .TP
 .B Ctrl\-N
-Next window, in the order windows were opened.
+Next active window (newest message first, then the busiest); when all are
+seen, the next window in the order they were opened.
 .TP
 .B Ctrl\-B
 Previously active window.
 .TP
 .B Ctrl\-P ", " Ctrl\-A
-Previous buffer / next active buffer.
+Previous window / same as Ctrl\-N.
 .TP
 .B Ctrl\-Z
 Cycle through highlights.
