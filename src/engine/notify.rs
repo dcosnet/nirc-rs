@@ -149,12 +149,15 @@ impl NotifyEngine {
                 let sz = if *size_bytes > 1_048_576 { format!("{:.1} MB", *size_bytes as f64 / 1_048_576.0) } else { format!("{} KB", *size_bytes / 1024) };
                 format!("{} offered {} ({}). Use /acceptfile to receive.", msg.sender, filename, sz)
             }
-            _ => format!("{}: {}", msg.sender, msg.body),
+            _ => format!("{}: {}", msg.sender, crate::core::format::strip(&msg.body)),
         };
 
         // Truncate body.
         let body = if body.len() > self.config.max_body_length {
-            format!("{}...", &body[..self.config.max_body_length.saturating_sub(3)])
+            // Cut between characters, never inside one.
+            let mut end = self.config.max_body_length.saturating_sub(3);
+            while !body.is_char_boundary(end) { end -= 1; }
+            format!("{}...", &body[..end])
         } else {
             body
         };
@@ -183,7 +186,7 @@ impl NotifyEngine {
 
     /// Check if a message contains a highlight word.
     fn is_highlight(&self, msg: &ChatMessage) -> bool {
-        let body_lower = msg.body.to_lowercase();
+        let body_lower = crate::core::format::strip(&msg.body).to_lowercase();
         self.highlight_words.iter().any(|w| {
             // Match whole words only.
             for segment in body_lower.split(|c: char| !c.is_alphanumeric() && c != '_') {
@@ -223,6 +226,18 @@ mod tests {
         assert!(engine.on_message(&msg));
         let notif = rx.blocking_recv().unwrap();
         assert!(notif.title.contains("#test"));
+    }
+
+    #[test]
+    fn long_text_is_cut_between_characters() {
+        for lead in 0..4 {
+            let (tx, mut rx) = mpsc::channel(8);
+            let mut engine = NotifyEngine::new("testuser", NotifyConfig::default(), tx);
+            let body = format!("\x034test\x02user{} {}", "!".repeat(lead), "\u{2588}".repeat(200));
+            assert!(engine.on_message(&make_msg(MessageKind::Text, "bob", &body)));
+            let text = rx.blocking_recv().unwrap().body;
+            assert!(text.starts_with("bob: testuser") && text.ends_with("\u{2588}...") && text.len() <= 200, "{text}");
+        }
     }
 
     #[test]

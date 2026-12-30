@@ -26,19 +26,13 @@
 //! All rendering uses `buf.set_string()` with explicit coordinates for
 //! character-level control.
 //!
-//! ## HTML-like markup
+//! ## Formatting
 //!
-//! Message bodies may contain simple HTML-like markup tags that affect rendering:
-//! - `<B>...</B>` — bold
-//! - `<I>...</I>` — italic (rendered as dim/underline in terminals that lack italics)
-//! - `<U>...</U>` — underline
-//! - `<R>...</R>` — reverse video
-//! - `<FONT COLOR="red">...</FONT>` — colored foreground (case-insensitive;
-//!   color names from `NaimColor::from_name`, or `#RRGGBB` mapped to nearest
-//!   8-color, or "bold"/"dim" attribute tags)
-//!
-//! Tags can nest but cannot overlap. Unknown tags are stripped (their content
-//! is rendered with the parent style). Malformed tags are rendered literally.
+//! IRC formatting codes and ANSI colours (see `core::format`) work on every
+//! protocol. On protocols other than IRC, bodies may also carry markup:
+//! `<B>`, `<I>`, `<U>`, `<R>` (reverse) and `<FONT COLOR="red">` or
+//! `COLOR="#RRGGBB"` (nearest of 8 colours). Tags nest; anything else in
+//! angle brackets is shown as typed.
 
 use crate::core::message::{ChatMessage, MessageKind};
 use crate::core::protocol::ProtocolType;
@@ -47,6 +41,7 @@ use chrono::Timelike;
 use ratatui::prelude::*;
 use ratatui::style::Modifier;
 use ratatui::widgets::Widget;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use std::collections::HashSet;
 
 const MAX_VISIBLE: usize = 500;
@@ -139,9 +134,8 @@ impl<'a> ChatView<'a> {
         if msg.is_own {
             return false;
         }
-        self.highlight_nicks
-            .iter()
-            .any(|n| msg.body.to_lowercase().contains(&n.to_lowercase()))
+        let body = crate::core::format::strip(&msg.body).to_lowercase();
+        self.highlight_nicks.iter().any(|n| body.contains(&n.to_lowercase()))
     }
 
     /// Check if the message source looks like a channel (starts with # or !).
@@ -149,8 +143,8 @@ impl<'a> ChatView<'a> {
         msg.source.starts_with('#') || msg.source.starts_with('!')
     }
 
-    /// Render a single message at the given y coordinate.
-    fn render_message(&self, msg: &ChatMessage, y: u16, area: Rect, buf: &mut Buffer) {
+    /// Timestamp column of a message.
+    fn stamp(&self, msg: &ChatMessage) -> (String, Style) {
         // ── Timestamp ───────────────────────────────────────────────
         // D2: timestamp color shifts by protocol — subtle per-protocol visual
         // identity so switching tabs gives a color-shift cue. IRC keeps the
@@ -160,7 +154,7 @@ impl<'a> ChatView<'a> {
         // origin_server_ts) are rendered with parentheses instead of brackets
         // and a dimmer style to visually distinguish them from local-clock
         // timestamps.
-        let (ts, ts_style) = if !self.timestamps {
+        if !self.timestamps {
             (String::new(), NaimStyle::fg(self.palette.text_fg))
         } else if msg.remote_ts {
             let ts_str = Self::format_remote_timestamp(&msg.timestamp);
@@ -189,177 +183,74 @@ impl<'a> ChatView<'a> {
             // use their protocol colour.
             let ts_color = if msg.protocol == ProtocolType::Irc { self.palette.event_fg } else { msg.protocol.naim_color() };
             (ts_str, NaimStyle::bold(ts_color))
-        };
-        buf.set_string(area.x, y, &ts, ts_style);
-        let mut x = area.x + ts.len() as u16;
-        if x >= area.x + area.width {
-            return;
         }
+    }
 
-        let max_x = area.x + area.width;
-
+    /// What stands before the body (sender, markers) and the body's style.
+    fn head(&self, msg: &ChatMessage) -> (Vec<(String, Style)>, Style) {
+        let p = &self.palette;
+        let text = NaimStyle::fg(p.text_fg);
+        let sender = |s: String, c| (s, NaimStyle::bold(c));
         match &msg.kind {
-            // ── Text messages ───────────────────────────────────────
             MessageKind::Text => {
-                if msg.is_own {
-                    // [HH:MM:SS] Name: body
-                    let name_style = NaimStyle::bold(self.palette.self_fg);
-                    let name = format!("{}: ", msg.sender);
-                    buf.set_string(x, y, &name, name_style);
-                    x += name.len() as u16;
-                } else if Self::is_channel(msg) && self.is_highlighted(msg) {
-                    // [HH:MM:SS] ►<Name> body  (highlighted — nick mentioned)
-                    // The ► marker (U+25BA BLACK RIGHT-POINTING POINTER) makes
-                    // the line jump out when scanning the buffer. The nick is
-                    // bold Yellow (buddy_waiting_fg) and the body is bold too,
-                    // so the entire line reads as "important" vs normal chat.
-                    let marker_style = NaimStyle::bold(NaimColor::Red);
-                    buf.set_string(x, y, "\u{25ba}", marker_style);
-                    x += 1;
-                    let name_style = NaimStyle::bold(self.palette.buddy_waiting_fg);
-                    let name = format!("<{}> ", msg.sender);
-                    buf.set_string(x, y, &name, name_style);
-                    x += name.len() as u16;
+                let highlighted = self.is_highlighted(msg);
+                let head = if msg.is_own {
+                    vec![sender(format!("{}: ", msg.sender), p.self_fg)]
+                } else if Self::is_channel(msg) && highlighted {
+                    // The marker and bold yellow make a line that mentions
+                    // you stand out when scanning the buffer.
+                    vec![
+                        ("\u{25ba}".to_owned(), NaimStyle::bold(NaimColor::Red)),
+                        sender(format!("<{}> ", msg.sender), p.buddy_waiting_fg),
+                    ]
                 } else if Self::is_channel(msg) {
-                    // [HH:MM:SS] <Name> body
-                    let name_style = NaimStyle::bold(self.palette.buddy_fg);
-                    let name = format!("<{}> ", msg.sender);
-                    buf.set_string(x, y, &name, name_style);
-                    x += name.len() as u16;
+                    vec![sender(format!("<{}> ", msg.sender), p.buddy_fg)]
                 } else {
-                    // PM/query: [HH:MM:SS] Name: body
-                    let name_style = NaimStyle::bold(self.palette.buddy_fg);
-                    let name = format!("{}: ", msg.sender);
-                    buf.set_string(x, y, &name, name_style);
-                    x += name.len() as u16;
-                }
-                // Body — bold if this is a highlight message, normal otherwise.
-                let body_style = if !msg.is_own && self.is_highlighted(msg) {
-                    NaimStyle::bold(self.palette.buddy_waiting_fg)
-                } else {
-                    NaimStyle::fg(self.palette.text_fg)
+                    vec![sender(format!("{}: ", msg.sender), p.buddy_fg)]
                 };
-                render_body(buf, x, y, max_x, &msg.body, body_style);
+                (head, if highlighted { NaimStyle::bold(p.buddy_waiting_fg) } else { text })
             }
-
-            // ── Action (/me) ────────────────────────────────────────
-            MessageKind::Action => {
-                // [HH:MM:SS] * Name body
-                let prefix_style = NaimStyle::fg(self.palette.buddy_fg);
-                buf.set_string(x, y, "* ", prefix_style);
-                x += 2;
-
-                let name_style = NaimStyle::bold(self.palette.buddy_fg);
-                let name = format!("{} ", msg.sender);
-                buf.set_string(x, y, &name, name_style);
-                x += name.len() as u16;
-
-                let body_style = NaimStyle::fg(self.palette.text_fg);
-                render_body(buf, x, y, max_x, &msg.body, body_style);
-            }
-
-            // ── Notice ──────────────────────────────────────────────
+            MessageKind::Action => (
+                vec![("* ".to_owned(), NaimStyle::fg(p.buddy_fg)), sender(format!("{} ", msg.sender), p.buddy_fg)],
+                text,
+            ),
+            // Connection notice: ※ body
+            MessageKind::Notice if msg.sender.is_empty() => (
+                vec![("\u{203B} ".to_owned(), NaimStyle::bold(p.event_alt_fg))],
+                NaimStyle::bold(p.event_fg),
+            ),
+            // User notice: -Name- body
             MessageKind::Notice => {
-                if msg.sender.is_empty() {
-                    // System/Connection notice: [HH:MM:SS] ※ body
-                    // (U+203B REFERENCE MARK — modernized from `*** `)
-                    let star_style = NaimStyle::bold(self.palette.event_alt_fg);
-                    buf.set_string(x, y, "\u{203B} ", star_style);
-                    x += 2;  // "※ " is two display cells (1 char + 1 space)
-
-                    let body_style = NaimStyle::bold(self.palette.event_fg);
-                    render_body(buf, x, y, max_x, &msg.body, body_style);
-                } else {
-                    // User notice: [HH:MM:SS] -Name- body  (IRC convention, preserved)
-                    let notice_style = NaimStyle::fg(self.palette.event_fg);
-                    let prefix = format!("-{}- ", msg.sender);
-                    buf.set_string(x, y, &prefix, notice_style);
-                    x += prefix.len() as u16;
-
-                    let body_style = NaimStyle::fg(self.palette.event_fg);
-                    render_body(buf, x, y, max_x, &msg.body, body_style);
-                }
+                let style = NaimStyle::fg(p.event_fg);
+                (vec![(format!("-{}- ", msg.sender), style)], style)
             }
-
-            // ── Private message ─────────────────────────────────────
             MessageKind::Private => {
-                if msg.is_own {
-                    let name_style = NaimStyle::bold(self.palette.self_fg);
-                    let name = format!("{}: ", msg.sender);
-                    buf.set_string(x, y, &name, name_style);
-                    x += name.len() as u16;
-                } else {
-                    let name_style = NaimStyle::bold(self.palette.buddy_fg);
-                    let name = format!("{}: ", msg.sender);
-                    buf.set_string(x, y, &name, name_style);
-                    x += name.len() as u16;
-                }
-                let body_style = NaimStyle::fg(self.palette.text_fg);
-                render_body(buf, x, y, max_x, &msg.body, body_style);
+                let color = if msg.is_own { p.self_fg } else { p.buddy_fg };
+                (vec![sender(format!("{}: ", msg.sender), color)], text)
             }
-
-            // ── Error ───────────────────────────────────────────────
-            MessageKind::Error => {
-                // [HH:MM:SS] ✗ Error: body
-                // (U+2717 BALLOT X — modernized from `*** Error: `)
-                let star_style = NaimStyle::bold(self.palette.event_alt_fg);
-                buf.set_string(x, y, "\u{2717} ", star_style);
-                x += 2;  // "✗ " is two display cells
-
-                let err_style = NaimStyle::bold(self.palette.event_fg);
-                buf.set_string(x, y, "Error: ", err_style);
-                x += "Error: ".len() as u16;
-
-                let body_style = NaimStyle::bold(self.palette.event_fg);
-                render_body(buf, x, y, max_x, &msg.body, body_style);
-            }
-
-            // ── Security alert ──────────────────────────────────────
-            // High-visibility rendering for CTCP scans, whois notifications,
-            // and other probes. Uses REVERSE VIDEO (fg/bg swap) to make the
-            // line jump out visually against normal chat. The ⚠ prefix
-            // (U+26A0 WARNING SIGN) is already in the body from the alert
-            // router; we just style the whole line bold + reversed.
-            //
-            // Color choice: red bg + bright white fg is the highest-contrast
-            // combination available in the 8-color naim palette. This is the
-            // same scheme terminals use for critical errors, so it reads as
-            // "stop and look at this" instantly.
+            MessageKind::Error => (
+                vec![
+                    ("\u{2717} ".to_owned(), NaimStyle::bold(p.event_alt_fg)),
+                    ("Error: ".to_owned(), NaimStyle::bold(p.event_fg)),
+                ],
+                NaimStyle::bold(p.event_fg),
+            ),
+            // White on red over the whole line: readable as "stop and look"
+            // at a glance. The warning sign is already in the body.
             MessageKind::Alert => {
-                // Reverse-video: bg = red (event_alt_fg maps to Yellow
-                // by default, but we want Red for alerts). Use Red bg
-                // with White fg for maximum contrast.
-                let alert_style = NaimStyle::bold_pair(NaimColor::White, NaimColor::Red);
-                // Fill the entire line width with the alert background so
-                // the highlight spans the full chat area, not just the text.
-                let line_width = max_x.saturating_sub(x) as usize;
-                let padded_body = format!(" {:<width$} ", msg.body, width = line_width.saturating_sub(2));
-                buf.set_string(x, y, &padded_body, alert_style);
+                let style = NaimStyle::bold_pair(NaimColor::White, NaimColor::Red);
+                (vec![(" ".to_owned(), style)], style)
             }
-
-            // ── File transfer ───────────────────────────────────────
-            MessageKind::FileTransfer {
-                filename,
-                size_bytes,
-                ..
-            } => {
+            MessageKind::FileTransfer { filename, size_bytes, .. } => {
                 let sz = if *size_bytes > 1_048_576 {
                     format!("{:.1} MB", *size_bytes as f64 / 1_048_576.0)
                 } else if *size_bytes > 1024 {
                     format!("{:.1} KB", *size_bytes as f64 / 1024.0)
                 } else {
-                    format!("{} B", size_bytes)
+                    format!("{size_bytes} B")
                 };
-                // Modernized prefix: "⇄ filename (size): " — U+21C4 evokes
-                // bidirectional transfer more directly than the [FILE]
-                // bracketed tag, and stays a single cell wide.
-                let prefix = format!("\u{21C4} {} ({}): ", filename, sz);
-                let prefix_style = NaimStyle::fg(self.palette.buddy_fg);
-                buf.set_string(x, y, &prefix, prefix_style);
-                x += prefix.chars().count() as u16;
-
-                let body_style = NaimStyle::fg(self.palette.buddy_fg);
-                render_body(buf, x, y, max_x, &msg.body, body_style);
+                let style = NaimStyle::fg(p.buddy_fg);
+                (vec![(format!("\u{21C4} {filename} ({sz}): "), style)], style)
             }
         }
     }
@@ -367,329 +258,261 @@ impl<'a> ChatView<'a> {
 
 impl Widget for ChatView<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        let vc = area.height as usize;
-        let mc = self.messages.len();
-        if vc == 0 || mc == 0 {
+        if area.height == 0 || area.width == 0 || self.messages.is_empty() {
             return;
         }
-
-        // Expand each message into one or more display lines.
-        //
-        // Two levels of splitting:
-        //   1. Split body on '\n' → logical lines (explicit newlines from
-        //      the sender, e.g. multi-line paste or IRC messages with
-        //      embedded newlines).
-        //   2. Wrap each logical line to fit the available width → display
-        //      lines. This is the fix for "extremely long lines from IRC
-        //      don't wrap and text is lost if resolution is small" — the
-        //      previous code only did step 1 and then truncated each
-        //      logical line at the right margin, dropping any text past
-        //      the visible width.
-        //
-        // Walk newest-to-oldest, accumulating at most `vc` display lines.
-        // Then render top-to-bottom (oldest visible at top, newest at bottom).
-        struct DispLine<'a> {
-            msg: &'a ChatMessage,
-            cont: Option<String>,  // None = primary line, Some = continuation
-        }
-        let mut display_lines: Vec<DispLine> = Vec::with_capacity(vc);
-
-        let scroll = self.scroll_offset.min(mc.saturating_sub(1));
-        let newest_idx = mc.saturating_sub(1).saturating_sub(scroll);
-
-        // Wrap width: each display line starts at `area.x + indent` (where
-        // indent = timestamp width = 11 chars for "[HH:MM:SS] "). The
-        // primary line ALSO has a sender prefix that takes additional
-        // space, but for the purposes of wrap-width calculation we use
-        // the indent-only width — this means the primary line's first
-        // wrapped chunk may still get slightly truncated by render_body
-        // if the sender prefix is long, but the wrap will continue onto
-        // the next line(s) so the full text is visible.
-        let ts_indent = self.ts_width();
-        let wrap_width = (area.width as usize).saturating_sub(ts_indent as usize).max(1);
-
-        for i in (0..=newest_idx).rev() {
-            if display_lines.len() >= vc {
+        let indent = self.ts_width().min(area.width - 1);
+        let width = (area.width - indent) as usize;
+        let last = self.messages.len() - 1;
+        let newest = last - self.scroll_offset.min(last);
+        // Newest message at the bottom, going up until the area is full.
+        let mut bottom = area.y + area.height;
+        for msg in self.messages[..=newest].iter().rev() {
+            if bottom == area.y {
                 break;
             }
-            let msg = &self.messages[i];
-            // Step 1: split on explicit newlines.
-            let body_lines: Vec<&str> = msg.body.split('\n').collect();
-            // Step 2: wrap each logical line to fit `wrap_width` columns.
-            // Collect into a flat list of (is_primary, text) pairs.
-            // The very first sub-line of the first logical line is the
-            // primary display line (gets the timestamp + sender prefix).
-            // Everything else is a continuation (indented to the timestamp).
-            let mut sub_lines: Vec<(bool, String)> = Vec::new();
-            for (j, line) in body_lines.iter().enumerate() {
-                let wrapped = wrap_text(line, wrap_width);
-                if wrapped.is_empty() {
-                    // Empty line — preserve as a blank display line.
-                    sub_lines.push((j == 0 && sub_lines.is_empty(), String::new()));
-                } else {
-                    for (k, sub) in wrapped.into_iter().enumerate() {
-                        let is_primary = j == 0 && k == 0 && sub_lines.is_empty();
-                        sub_lines.push((is_primary, sub));
-                    }
-                }
-            }
-            // Push sub-lines in reverse so the primary line ends up at the
-            // bottom of this message's block (matches the existing layout:
-            // newest message at the bottom of the visible area).
-            for (is_primary, text) in sub_lines.into_iter().rev() {
-                if display_lines.len() >= vc {
+            let (head, style) = self.head(msg);
+            let head_width: usize = head.iter().map(|(t, _)| t.width()).sum();
+            let body = Body::new(msg, style);
+            let rows = wrap_text(&body.text, width.saturating_sub(head_width), width);
+            for (k, row) in rows.iter().enumerate().rev() {
+                if bottom == area.y {
                     break;
                 }
-                if is_primary {
-                    display_lines.push(DispLine { msg, cont: None });
-                } else {
-                    display_lines.push(DispLine { msg, cont: Some(text) });
-                }
-            }
-        }
-
-        // display_lines is newest-first. Render so that the LAST element in
-        // the vector appears at the BOTTOM of the visible area.
-        let total = display_lines.len();
-        for (k, dl) in display_lines.iter().enumerate() {
-            // k=0 is newest → goes at the bottom (y = area.y + vc - 1)
-            // k=total-1 is oldest visible → goes at the top (y = area.y + vc - total)
-            let y = area.y + (vc.saturating_sub(total) + (total - 1 - k)) as u16;
-            if y >= area.y + area.height {
-                break;
-            }
-            if let Some(cont_body) = &dl.cont {
-                // Continuation line: render just the body (no timestamp/sender).
-                let body_style = NaimStyle::fg(self.palette.text_fg);
-                let indent = self.ts_width();
+                bottom -= 1;
+                let mut x = area.x + indent;
                 let max_x = area.x + area.width;
-                let start_x = area.x + indent;
-                if start_x < max_x {
-                    render_body(buf, start_x, y, max_x, cont_body, body_style);
+                if msg.kind == MessageKind::Alert {
+                    buf.set_style(Rect::new(x, bottom, max_x - x, 1), style);
                 }
-            } else {
-                self.render_message(dl.msg, y, area, buf);
+                if k == 0 {
+                    let (ts, ts_style) = self.stamp(msg);
+                    buf.set_stringn(area.x, bottom, &ts, indent as usize, ts_style);
+                    for (text, st) in &head {
+                        x = buf.set_stringn(x, bottom, text, (max_x - x) as usize, *st).0;
+                    }
+                }
+                body.draw(row.clone(), buf, x, bottom, max_x);
             }
         }
     }
 }
 
-/// Word-wrap a single line of text to fit within `max_cols` display columns.
-///
-/// Breaks on whitespace when possible (word-wrap); falls back to hard
-/// character breaks for words longer than `max_cols` (e.g. long URLs).
-/// Returns a list of wrapped sub-lines, none longer than `max_cols`
-/// characters. Empty input returns a single empty string (so the caller
-/// still allocates a display line for blank lines).
-///
-/// This is the fix for the "extremely long lines from IRC don't wrap and
-/// text is lost if resolution is small" bug — the previous renderer
-/// truncated each body line at the right margin, dropping everything past
-/// the visible width. With wrapping, long lines continue onto subsequent
-/// display lines so the full text is always readable, even on an 80-col
-/// terminal receiving a 500-char IRC message.
-fn wrap_text(text: &str, max_cols: usize) -> Vec<String> {
-    if max_cols == 0 {
-        return vec![text.to_string()];
-    }
-    if text.is_empty() {
-        return vec![String::new()];
-    }
-    let mut result: Vec<String> = Vec::new();
-    let mut current = String::new();
-    for word in text.split(' ') {
-        if current.is_empty() {
-            // First word on this wrapped line.
-            if word.chars().count() <= max_cols {
-                current.push_str(word);
-            } else {
-                // Word itself is longer than max_cols — hard-break it.
-                let mut remaining: String = word.to_string();
-                while remaining.chars().count() > max_cols {
-                    let take: String = remaining.chars().take(max_cols).collect();
-                    result.push(take);
-                    remaining = remaining.chars().skip(max_cols).collect();
-                }
-                if !remaining.is_empty() {
-                    current.push_str(&remaining);
-                }
+/// A message body as plain text plus the style of each stretch of it.
+struct Body {
+    text: String,
+    /// (end byte, style), in order.
+    runs: Vec<(usize, Style)>,
+}
+
+impl Body {
+    /// Formatting codes become styles; markup tags too, except on IRC, where
+    /// `<b>` or `<stdio.h>` is something a person typed. URLs are underlined.
+    fn new(msg: &ChatMessage, base: Style) -> Self {
+        let mut text = String::new();
+        let mut runs: Vec<(usize, Style)> = Vec::new();
+        for (piece, attrs) in crate::core::format::parse(&msg.body) {
+            let style = attrs_style(attrs, base);
+            let parts = if msg.protocol == ProtocolType::Irc { vec![(piece, style)] } else { parse_markup(&piece, style) };
+            for (t, st) in parts {
+                text.push_str(&t);
+                runs.push((text.len(), st));
             }
-        } else {
-            let candidate_len = current.chars().count() + 1 + word.chars().count();
-            if candidate_len <= max_cols {
-                current.push(' ');
-                current.push_str(word);
-            } else {
-                // Doesn't fit — flush current, start new line with word.
-                result.push(std::mem::take(&mut current));
-                if word.chars().count() <= max_cols {
-                    current.push_str(word);
-                } else {
-                    // Long word — hard-break.
-                    let mut remaining: String = word.to_string();
-                    while remaining.chars().count() > max_cols {
-                        let take: String = remaining.chars().take(max_cols).collect();
-                        result.push(take);
-                        remaining = remaining.chars().skip(max_cols).collect();
-                    }
-                    if !remaining.is_empty() {
-                        current.push_str(&remaining);
-                    }
-                }
+        }
+        for url in crate::tui::media::detect_urls(&text) {
+            runs = underline(runs, url.byte_start, url.byte_end);
+        }
+        Self { text, runs }
+    }
+
+    /// Draw the bytes of `row` starting at `x`.
+    fn draw(&self, row: std::ops::Range<usize>, buf: &mut Buffer, mut x: u16, y: u16, max_x: u16) {
+        let mut start = 0;
+        for &(end, style) in &self.runs {
+            let (a, b) = (start.max(row.start), end.min(row.end));
+            if a < b && x < max_x {
+                x = buf.set_stringn(x, y, &self.text[a..b], (max_x - x) as usize, style).0;
+            }
+            start = end;
+        }
+    }
+}
+
+/// Mark the bytes `from..to` as a link.
+fn underline(runs: Vec<(usize, Style)>, from: usize, to: usize) -> Vec<(usize, Style)> {
+    let mut out = Vec::with_capacity(runs.len() + 2);
+    let mut start = 0;
+    for (end, style) in runs {
+        let link = style.add_modifier(Modifier::UNDERLINED).fg(Color::Cyan);
+        for (stop, st) in [(from.clamp(start, end), style), (to.clamp(start, end), link), (end, style)] {
+            if stop > start {
+                out.push((stop, st));
+                start = stop;
             }
         }
     }
-    if !current.is_empty() {
-        result.push(current);
+    out
+}
+
+/// Formatting on top of the style a message line has.
+fn attrs_style(a: crate::core::format::Attrs, base: Style) -> Style {
+    let mut s = base;
+    if let Some(c) = a.fg { s = s.fg(Color::Indexed(c)); }
+    if let Some(c) = a.bg { s = s.bg(Color::Indexed(c)); }
+    for (on, m) in [
+        (a.bold, Modifier::BOLD),
+        (a.italic, Modifier::ITALIC),
+        (a.underline, Modifier::UNDERLINED),
+        (a.strike, Modifier::CROSSED_OUT),
+        (a.reverse, Modifier::REVERSED),
+    ] {
+        if on { s = s.add_modifier(m); }
     }
-    if result.is_empty() {
-        result.push(String::new());
+    s
+}
+
+/// Break `text` into rows and return their byte ranges.
+///
+/// The first row has `first` columns (the sender takes the rest), the others
+/// have `rest`. Rows break at a space where there is one, inside a word
+/// otherwise, and always at a newline. Only the space a row breaks at is left
+/// out: leading and repeated spaces stay, because drawings are made of them.
+fn wrap_text(text: &str, first: usize, rest: usize) -> Vec<std::ops::Range<usize>> {
+    let rest = rest.max(1);
+    let mut rows = Vec::new();
+    let mut avail = first;
+    // Next to nothing left beside a long name: start below it.
+    if first < rest.min(8) && !text.is_empty() {
+        rows.push(0..0);
+        avail = rest;
     }
-    result
+    let mut line_start = 0;
+    for line in text.split('\n') {
+        let line_end = line_start + line.len();
+        let (mut start, mut used) = (line_start, 0);
+        let mut space: Option<usize> = None;
+        let mut word_seen = false;
+        for (off, ch) in line.char_indices() {
+            let i = line_start + off;
+            let w = ch.width().unwrap_or(0);
+            if used + w > avail && used > 0 {
+                let next = match (ch, space) {
+                    (' ', _) => { rows.push(start..i); i + 1 }
+                    (_, Some(sp)) => { rows.push(start..sp); sp + 1 }
+                    _ => { rows.push(start..i); i }
+                };
+                start = next;
+                used = text.get(start..i).map_or(0, |t| t.width());
+                avail = rest;
+                space = None;
+                if ch == ' ' {
+                    word_seen = false;
+                    continue;
+                }
+            }
+            used += w;
+            if ch != ' ' {
+                word_seen = true;
+            } else if word_seen {
+                space = Some(i);
+            }
+        }
+        rows.push(start.min(line_end)..line_end);
+        avail = rest;
+        line_start = line_end + 1;
+    }
+    rows
 }
 
 #[cfg(test)]
-mod wrap_tests {
-    use super::wrap_text;
+mod view_tests {
+    use super::*;
 
-    #[test]
-    fn short_text_fits_one_line() {
-        let lines = wrap_text("hello world", 80);
-        assert_eq!(lines, vec!["hello world"]);
+    fn wrapped(text: &str, first: usize, rest: usize) -> Vec<&str> {
+        wrap_text(text, first, rest).into_iter().map(|r| &text[r]).collect()
+    }
+
+    fn msg(body: &str) -> ChatMessage {
+        ChatMessage::text(ProtocolType::Irc, "#art", "al", body, false)
+    }
+
+    /// Draw without timestamps and return the rows as text and the buffer.
+    fn draw(m: &[ChatMessage], w: u16, h: u16) -> (Vec<String>, Buffer) {
+        let area = Rect::new(0, 0, w, h);
+        let mut buf = Buffer::empty(area);
+        ChatView::with_palette(m, &NaimPalette::default(), &HashSet::new(), 0).timestamps(false).render(area, &mut buf);
+        let rows = (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>().trim_end().to_owned()).collect();
+        (rows, buf)
     }
 
     #[test]
-    fn wraps_at_word_boundary() {
-        let lines = wrap_text("one two three four", 10);
-        // "one two" (7) + " three" would be 13 > 10, so wrap after "two"
-        assert_eq!(lines, vec!["one two", "three four"]);
+    fn wraps_at_words_and_inside_long_ones() {
+        assert_eq!(wrapped("hello world foo bar", 11, 11), ["hello world", "foo bar"]);
+        assert_eq!(wrapped("abcdefghijklmnopqrstuvwxyz", 10, 10), ["abcdefghij", "klmnopqrst", "uvwxyz"]);
+        assert_eq!(wrapped("", 10, 10), [""]);
+        assert_eq!(wrapped("a\n\nb", 10, 10), ["a", "", "b"]);
     }
 
     #[test]
-    fn hard_breaks_long_words() {
-        // A 20-char "word" with no spaces, max_cols=10 → two 10-char lines + remainder.
-        let long = "abcdefghijklmnopqrstuvwxyz";
-        let lines = wrap_text(long, 10);
-        assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0].chars().count(), 10);
-        assert_eq!(lines[1].chars().count(), 10);
-        assert_eq!(lines[2], "uvwxyz");
+    fn keeps_the_spaces_of_drawings() {
+        assert_eq!(wrapped("   /\\   /\\", 20, 20), ["   /\\   /\\"]);
+        assert_eq!(wrapped("     ", 10, 10), ["     "]);
     }
 
     #[test]
-    fn empty_input_returns_one_empty_line() {
-        let lines = wrap_text("", 80);
-        assert_eq!(lines, vec![""]);
+    fn wrapping_loses_nothing() {
+        let text = "one  two three \u{4f60}\u{597d} https://example.org/a/very/long/path x   y end";
+        for first in 0..30 {
+            for rest in 1..30 {
+                let got: String = wrapped(text, first.min(rest), rest).concat();
+                assert_eq!(got.replace(' ', ""), text.replace(' ', ""), "{first} {rest}");
+            }
+        }
     }
 
     #[test]
-    fn long_url_is_hard_broken() {
-        let url = "https://example.com/very/long/path/that/exceeds/width";
-        let lines = wrap_text(url, 20);
-        // Every line should be <= 20 chars.
-        for line in &lines {
-            assert!(line.chars().count() <= 20, "line '{}' is {} chars (> 20)", line, line.chars().count());
+    fn text_beside_the_sender_is_complete() {
+        let words: Vec<String> = (0..30).map(|n| format!("word{n}")).collect();
+        let (rows, _) = draw(&[msg(&words.join(" "))], 40, 10);
+        let shown = rows.join(" ");
+        for w in &words {
+            assert!(shown.split_whitespace().any(|s| s == w), "{w} is missing: {rows:?}");
         }
-        // Concatenated, they should reconstruct the original.
-        assert_eq!(lines.join(""), url);
     }
-}
 
-// ─── Helper: render body text with A4 HTML-like markup, truncating to fit ───
-
-/// Render a message body that may contain `<B>`, `<I>`, `<U>`, `<R>`, and
-/// `<FONT COLOR="...">` markup tags. Each segment is rendered with the
-/// appropriate `Style` derived from the parent `style` plus the tag's modifier.
-///
-/// URLs (http://, https://, ftp://, www.) are automatically underlined and
-/// rendered in the accent color so they're visually distinct. This is the
-/// foundation for the inline-photo and external-video features — when a
-/// URL points to an image, a future version of this renderer will replace
-/// the URL text with the inline image (if the terminal supports it); when
-/// it points to a video, a placeholder like `[video: URL]` is shown and
-/// the user can launch it externally via `/video <url>` or a key binding.
-///
-/// Tags are parsed left-to-right; unknown tags are stripped (their content is
-/// rendered with the inherited style). Malformed tags (e.g. missing `>`) are
-/// rendered literally as text.
-#[inline]
-fn render_body(buf: &mut Buffer, x: u16, y: u16, max_x: u16, body: &str, style: Style) {
-    if x >= max_x {
-        return;
+    #[test]
+    fn colors_reach_the_screen() {
+        let (rows, buf) = draw(&[msg("\x030,4 \u{2588}\x0f ok")], 20, 1);
+        assert_eq!(rows[0], "<al>  \u{2588} ok");
+        assert_eq!((buf[(5, 0)].fg, buf[(5, 0)].bg), (Color::Indexed(15), Color::Indexed(9)));
+        assert_eq!(buf[(6, 0)].bg, Color::Indexed(9));
+        assert_eq!(buf[(8, 0)].bg, Color::Reset);
     }
-    let remaining = (max_x - x) as usize;
-    let segments = parse_markup(body, style);
-    let mut cur_x = x;
-    let mut remaining_cols = remaining;
-    for (text, seg_style) in segments {
-        if remaining_cols == 0 {
-            break;
-        }
-        // Within this segment, scan for URLs and underline them. The
-        // non-URL portions use seg_style as-is; URL portions get an
-        // underline + a distinctive color (Cyan, the traditional naim
-        // link color).
-        let url_spans = crate::tui::media::detect_urls(&text);
-        if url_spans.is_empty() {
-            // Fast path: no URLs, render the whole segment at once.
-            let chars: Vec<char> = text.chars().collect();
-            let take = chars.len().min(remaining_cols);
-            if take > 0 {
-                let truncated: String = chars.iter().take(take).collect();
-                buf.set_string(cur_x, y, &truncated, seg_style);
-                cur_x += take as u16;
-                remaining_cols -= take;
-            }
-            continue;
-        }
-        // Slow path: walk the segment, splitting on URL boundaries.
-        let url_style = seg_style
-            .add_modifier(Modifier::UNDERLINED)
-            .fg(ratatui::style::Color::Cyan);
-        let mut last_end = 0;
-        for span in &url_spans {
-            // Render the non-URL text before this span.
-            if span.byte_start > last_end {
-                let before = &text[last_end..span.byte_start];
-                let chars: Vec<char> = before.chars().collect();
-                let take = chars.len().min(remaining_cols);
-                if take > 0 {
-                    let truncated: String = chars.iter().take(take).collect();
-                    buf.set_string(cur_x, y, &truncated, seg_style);
-                    cur_x += take as u16;
-                    remaining_cols -= take;
-                }
-                if remaining_cols == 0 {
-                    break;
-                }
-            }
-            // Render the URL itself with the URL style.
-            let url_text = &text[span.byte_start..span.byte_end];
-            let chars: Vec<char> = url_text.chars().collect();
-            let take = chars.len().min(remaining_cols);
-            if take > 0 {
-                let truncated: String = chars.iter().take(take).collect();
-                buf.set_string(cur_x, y, &truncated, url_style);
-                cur_x += take as u16;
-                remaining_cols -= take;
-            }
-            if remaining_cols == 0 {
-                break;
-            }
-            last_end = span.byte_end;
-        }
-        // Render any trailing non-URL text after the last URL.
-        if remaining_cols > 0 && last_end < text.len() {
-            let after = &text[last_end..];
-            let chars: Vec<char> = after.chars().collect();
-            let take = chars.len().min(remaining_cols);
-            if take > 0 {
-                let truncated: String = chars.iter().take(take).collect();
-                buf.set_string(cur_x, y, &truncated, seg_style);
-                cur_x += take as u16;
-                remaining_cols -= take;
-            }
-        }
+
+    #[test]
+    fn color_continues_on_the_next_row() {
+        let (_, buf) = draw(&[msg("\x0312aaaa bbbb cccc dddd eeee")], 16, 4);
+        assert_eq!(buf[(0, 3)].fg, Color::Indexed(12));
+    }
+
+    #[test]
+    fn irc_text_in_angle_brackets_is_text() {
+        let (rows, _) = draw(&[msg("#include <stdio.h> a<b>c")], 60, 1);
+        assert_eq!(rows[0], "<al> #include <stdio.h> a<b>c");
+    }
+
+    #[test]
+    fn links_are_underlined_inside_colors() {
+        let (_, buf) = draw(&[msg("\x034see http://a.example/\x03x now")], 60, 1);
+        assert_eq!(buf[(5, 0)].fg, Color::Indexed(9));
+        assert!(buf[(9, 0)].modifier.contains(Modifier::UNDERLINED));
+        assert!(!buf[(6, 0)].modifier.contains(Modifier::UNDERLINED));
+    }
+
+    #[test]
+    fn tiny_windows_do_not_panic() {
+        let m = [msg("\x034,1\u{4f60}\u{597d} hello"), ChatMessage::alert(ProtocolType::Irc, "#a", "x", "probe")];
+        for w in 0..14 { for h in 0..4 { draw(&m, w, h); } }
     }
 }
 
@@ -708,8 +531,7 @@ type MarkupSegment = (String, Style);
 ///
 /// Nesting is supported (e.g. `<B>bold <I>both</I></B>`). Closing tags pop the
 /// most recent matching open tag. Mismatched closes (e.g. `</I>` when no `<I>`
-/// is open) are ignored. Unknown tags (e.g. `<FOO>`) are treated as no-ops
-/// (their content is rendered with the inherited style).
+/// is open) are ignored. Anything else in angle brackets is text.
 pub fn parse_markup(input: &str, base_style: Style) -> Vec<MarkupSegment> {
     let mut segments: Vec<MarkupSegment> = Vec::new();
     let mut stack: Vec<Style> = vec![base_style];
@@ -721,6 +543,11 @@ pub fn parse_markup(input: &str, base_style: Style) -> Vec<MarkupSegment> {
         if bytes[i] == b'<' {
             // Find the matching '>'
             if let Some(end) = find_tag_end(input, i) {
+                if !is_markup(&input[i + 1..end]) {
+                    current_text.push('<');
+                    i += 1;
+                    continue;
+                }
                 // Flush any pending text with the current style
                 if !current_text.is_empty() {
                     let style = *stack.last().unwrap();
@@ -746,6 +573,12 @@ pub fn parse_markup(input: &str, base_style: Style) -> Vec<MarkupSegment> {
         segments.push((current_text, style));
     }
     segments
+}
+
+/// Whether the text between `<` and `>` is one of the supported tags.
+fn is_markup(tag: &str) -> bool {
+    let name = tag.strip_prefix('/').unwrap_or(tag).split(char::is_whitespace).next().unwrap_or("");
+    ["B", "I", "U", "R", "FONT"].iter().any(|t| name.eq_ignore_ascii_case(t))
 }
 
 /// Find the index of the `>` that closes a tag starting at `start` (which must
@@ -973,9 +806,9 @@ mod markup_tests {
     }
 
     #[test]
-    fn unknown_tag_strips_content_kept() {
-        let segs = parse_markup("<FOO>kept</FOO>", base());
-        assert_eq!(segs[0].0, "kept");
+    fn other_angle_brackets_are_text() {
+        let segs = parse_markup("<FOO>kept</FOO> a < b > c", base());
+        assert_eq!(segs[0].0, "<FOO>kept</FOO> a < b > c");
         assert_eq!(segs[0].1, base());  // no modifier change
     }
 

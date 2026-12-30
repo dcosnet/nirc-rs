@@ -9,7 +9,7 @@ terminal window, laid out the way naim was: a chat area, a one-line status
 bar on top, a one-line input bar below, and a window list on the right. No
 browser engine, no JavaScript runtime.
 
-**Version:** 0.12.0
+**Version:** 0.13.0
 **License:** GPL-3.0-or-later
 **Author:** Jeremy Anderson — dcos.net
 **Repository:** https://github.com/dcosnet/nirc-rs
@@ -82,6 +82,12 @@ command of that name, or is reported as unknown — it is never sent as chat.
 The palette follows naim's colour slots. Built-in themes: `default`,
 `solarized`, `gruvbox`, `dracula`; any colour can be overridden under
 `[appearance.custom_colors]`.
+
+Messages show IRC formatting (mIRC colours 0-98, hex colours, bold, italic,
+underline, strikethrough, reverse) and ANSI colour sequences. ANSI art in
+UTF-8 or code page 437 keeps its spacing; give it a window at least as wide
+as the drawing. Extended colours need a terminal with 256 colours
+(`echo $TERM` should end in `-256color`). Logs are written without codes.
 
 ---
 

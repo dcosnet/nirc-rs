@@ -1,5 +1,6 @@
 pub mod app;
 pub mod command;
+pub mod format;
 pub mod history;
 pub mod message;
 pub mod protocol;

@@ -4,6 +4,29 @@ This file summarizes the patch batches applied to nirc-rs, newest first.
 
 ---
 
+## 0.13.0 — Colours and ANSI art
+
+**Date:** 2026-12-30
+
+- **IRC formatting** is shown: colours 0-98 with backgrounds, hex colours,
+  bold, italic, underline, strikethrough, reverse and reset. ANSI colour
+  sequences (16, 256 and RGB) work too. Any other control character or
+  escape sequence is dropped.
+- **ANSI art** keeps its shape: leading and repeated spaces stay, and so do
+  spaces at the end of a line. Lines that are not UTF-8 are decoded as code
+  page 437 (DOS art) or Windows-1252; such a line ended the connection.
+- Long messages show every word. The part of the first row that the sender's
+  name takes up was missing from the text.
+- On IRC, text in angle brackets such as `<stdio.h>` is shown as typed.
+  Markup tags stay available on the other protocols.
+- A desktop notification for a long message with non-ASCII text could end
+  the program; the text is cut between characters.
+- A line that arrives in several parts is complete even when a command is
+  sent in between.
+- Logs, notifications and nick highlights use the text without codes.
+
+---
+
 ## 0.12.0 — DCTS
 
 **Date:** 2026-12-25

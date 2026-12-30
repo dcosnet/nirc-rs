@@ -240,7 +240,7 @@ fn format_message_line(msg: &ChatMessage) -> String {
         MessageKind::FileTransfer { filename, .. } => format!("[FILE] {}", filename),
         MessageKind::Alert => format!("[ALERT] {}", msg.sender),
     };
-    format!("[{}] {} {}\n", ts, prefix, msg.body)
+    format!("[{}] {} {}\n", ts, prefix, crate::core::format::strip(&msg.body))
 }
 
 /// Build the rotated-path for `path` with index `n`, e.g. `#test.log` →

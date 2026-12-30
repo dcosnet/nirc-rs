@@ -269,7 +269,7 @@ impl App {
         if msg.is_own {
             return false;
         }
-        let body_lower = msg.body.to_lowercase();
+        let body_lower = crate::core::format::strip(&msg.body).to_lowercase();
         for nick in &self.highlight_nicks {
             for segment in body_lower.split(|c: char| !c.is_alphanumeric() && c != '_') {
                 if segment == nick {

@@ -365,7 +365,7 @@ pub type IrcLine<'a> = (HashMap<String, String>, &'a str, &'a str, Vec<&'a str>,
 /// IRCv3 message tags (the `@key=value;...` prefix) are parsed into a
 /// HashMap, empty when the line has none.
 pub fn parse_irc_message(line: &str) -> Option<IrcLine<'_>> {
-    let mut rest = line.trim();
+    let mut rest = line.trim_start().trim_end_matches(['\r', '\n']);
     // IRCv3 tags: @key=value;key2=value2 ...
     let mut tags = HashMap::new();
     if rest.starts_with('@') {
@@ -415,6 +415,10 @@ pub fn parse_irc_message(line: &str) -> Option<IrcLine<'_>> {
         if !param_part.is_empty() { params = param_part.split(' ').filter(|s| !s.is_empty()).collect(); }
     } else {
         if !rest.is_empty() { params = rest.split(' ').filter(|s| !s.is_empty()).collect(); }
+    }
+    // Spaces at the end of a message can be part of a drawing.
+    if !matches!(command, "PRIVMSG" | "NOTICE") {
+        trailing = trailing.map(str::trim_end);
     }
     Some((tags, prefix, command, params, trailing))
 }
@@ -827,14 +831,15 @@ where
         nick_away: HashMap::new(),
     };
 
-    let mut line_buf = String::new();
+    // Bytes of the line being received. A line can arrive in parts with other
+    // events in between, so it is only cleared once the line is complete.
+    let mut raw_line: Vec<u8> = Vec::new();
     // Keepalive state: track when we last received data from the server.
     let mut last_data = std::time::Instant::now();
     // ping_sent is tracked implicitly via ping_deadline: Some(...) means a PING is outstanding.
     let mut ping_deadline: Option<std::time::Instant> = None;
 
     loop {
-        line_buf.clear();
         // Calculate the next keepalive deadline.
         let keepalive_delay = if let Some(dl) = ping_deadline {
             // Waiting for PONG — use the shorter remaining time.
@@ -845,7 +850,7 @@ where
         };
 
         tokio::select! {
-            n = buf_reader.read_line(&mut line_buf) => {
+            n = buf_reader.read_until(b'\n', &mut raw_line) => {
                 match n {
                     Ok(0) => {
                         info!("IRC connection closed by server");
@@ -856,6 +861,8 @@ where
                         last_data = std::time::Instant::now();
                         ping_deadline = None;
 
+                        let line_buf = crate::core::format::decode_line(&raw_line);
+                        raw_line.clear();
                         let line = line_buf.trim_end_matches(['\r', '\n']);
                         if line.is_empty() { continue; }
                         debug!(%line, "IRC raw");
@@ -1023,6 +1030,14 @@ where
     }
 }
 
+/// Read one line of any encoding into `line`; 0 means end of stream.
+async fn read_line<R: AsyncRead + Unpin>(reader: &mut BufReader<R>, line: &mut String) -> std::io::Result<usize> {
+    let mut raw = Vec::new();
+    let n = reader.read_until(b'\n', &mut raw).await?;
+    *line = crate::core::format::decode_line(&raw);
+    Ok(n)
+}
+
 /// IRCv3 CAP negotiation (CAP LS 302 → CAP REQ → CAP ACK/NAK) plus optional
 /// SASL flow. Returns the list of ACK'd capabilities. If the server does not
 /// support CAP at all (no reply within a few reads), returns an empty list.
@@ -1044,7 +1059,7 @@ where
     let mut line_buf = String::new();
     loop {
         line_buf.clear();
-        let n = reader.read_line(&mut line_buf).await?;
+        let n = read_line(reader, &mut line_buf).await?;
         if n == 0 {
             anyhow::bail!("connection closed during CAP LS");
         }
@@ -1119,7 +1134,7 @@ where
     let mut acked: Vec<String> = Vec::new();
     loop {
         line_buf.clear();
-        let n = reader.read_line(&mut line_buf).await?;
+        let n = read_line(reader, &mut line_buf).await?;
         if n == 0 {
             anyhow::bail!("connection closed during CAP REQ");
         }
@@ -1219,7 +1234,7 @@ where
 
     loop {
         line_buf.clear();
-        let n = reader.read_line(&mut line_buf).await?;
+        let n = read_line(reader, &mut line_buf).await?;
         if n == 0 {
             anyhow::bail!("connection closed during SASL");
         }
@@ -2441,6 +2456,20 @@ mod tests {
 
     // === Existing tests (kept as-is) ===
     #[test] fn parse_privmsg() { let (_tags, p, c, params, t) = parse_irc_message(":nick!user@host PRIVMSG #test :hello world").unwrap(); assert!(_tags.is_empty()); assert_eq!(p, "nick!user@host"); assert_eq!(c, "PRIVMSG"); assert_eq!(params, vec!["#test"]); assert_eq!(t, Some("hello world")); }
+    #[test] fn message_keeps_its_spaces() {
+        let (_, _, _, _, t) = parse_irc_message(":n!u@h PRIVMSG #ch :  /\\  \x0f  \r\n").unwrap();
+        assert_eq!(t, Some("  /\\  \x0f  "));
+        let (_, _, _, _, t) = parse_irc_message(":s 353 me = #ch :me al \r\n").unwrap();
+        assert_eq!(t, Some("me al"));
+    }
+    #[tokio::test] async fn reads_lines_of_any_encoding() {
+        let mut r = BufReader::new(&b"caf\xe9\r\n\xdb\xdb\xdb\r\nok\r\n"[..]);
+        let mut l = String::new();
+        for want in ["caf\u{e9}\r\n", "\u{2588}\u{2588}\u{2588}\r\n", "ok\r\n", ""] {
+            assert_eq!(read_line(&mut r, &mut l).await.unwrap(), if want.is_empty() { 0 } else { want.chars().count() });
+            assert_eq!(l, want);
+        }
+    }
     #[test] fn parse_join() { let (_tags, _p, c, params, t) = parse_irc_message(":nick!u@h JOIN #test").unwrap(); assert_eq!(c, "JOIN"); assert_eq!(params, vec!["#test"]); assert_eq!(t, None); }
     #[test] fn parse_no_prefix() { let (_tags, _p, c, params, t) = parse_irc_message("PING :12345").unwrap(); assert!(_tags.is_empty()); assert_eq!(_p, ""); assert_eq!(c, "PING"); assert!(params.is_empty()); assert_eq!(t, Some("12345")); }
     #[test] fn parse_notice() { let (_tags, _p, c, params, t) = parse_irc_message(":snooper NOTICE #test :hi").unwrap(); assert_eq!(c, "NOTICE"); assert_eq!(params, vec!["#test"]); assert_eq!(t, Some("hi")); }
