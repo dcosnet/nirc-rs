@@ -4,6 +4,27 @@ This file summarizes the patch batches applied to nirc-rs, newest first.
 
 ---
 
+## 0.18.0 — Several networks, history, search, proxy
+
+**Date:** 2026-12-31
+
+- Several IRC networks at once, each of them for reading and writing. A message
+  goes to the network of its window, never to another one. Windows of the same
+  name on two networks are kept apart as `#rust` and `#rust@oftc`, with their
+  own logs and history. Each network has its own nickname. `/network` chooses
+  where commands typed in `Status` go; `/disconnect oftc` leaves one network.
+- History from servers and bouncers (`chathistory`, ZNC playback): messages
+  missed while away are put in their place in time, without repeats or alerts.
+- `/search text`, then `/search` for older matches; `/search -all text` for all
+  windows.
+- SOCKS5 proxy for IRC, also with a login and for Tor's `.onion` addresses:
+  `irc_proxy` for all servers or `proxy` for one.
+- Scrolling back reaches everything that is kept (`max_scrollback`), not only
+  the last 500 messages.
+- A server's last words after `/disconnect` go to `Status`.
+
+---
+
 ## 0.17.0 — All the colours in tmux
 
 **Date:** 2026-12-30

@@ -9,7 +9,7 @@ terminal window, laid out the way naim was: a chat area, a one-line status
 bar on top, a one-line input bar below, and a window list on the right. No
 browser engine, no JavaScript runtime.
 
-**Version:** 0.17.0
+**Version:** 0.18.0
 **License:** GPL-3.0-or-later
 **Author:** Jeremy Anderson — dcos.net
 **Repository:** https://github.com/dcosnet/nirc-rs
@@ -85,6 +85,39 @@ output, notices from services) goes to the one `Status` window. With several
 networks each line there names its network. ADC hubs keep their own window,
 because the hub is the chat room. Quits and nickname changes show in the
 channels the person is in.
+
+### Several IRC networks
+
+Be on as many IRC networks as you like. What you type goes to the network of
+the window you type it in, with the nickname you have there. If two networks
+have a window of the same name, the second is called `#rust@oftc`. That form
+works in commands too: `/msg #rust@oftc hello`, `/join #rust@oftc`,
+`/whois bob@oftc`. Commands typed in `Status` go to the network connected last;
+`/network` lists the networks and `/network oftc` chooses one.
+
+### History from servers and bouncers
+
+Servers and bouncers with `chathistory` (soju, for example) are asked for the
+last 100 messages when you join a channel, and for private messages of the last
+two days. The playback of ZNC is understood as well. Old messages are put where
+they belong in time, once, and cause no alerts. `history = 0` in a server's
+settings turns it off.
+
+### Searching
+
+`/search word` goes to the newest message in the window that contains the word;
+`/search` alone goes on to the next older one. The time of the message found is
+shown inverted. `/search -all word` lists the matches of all windows in `Status`.
+
+### SOCKS5 and Tor
+
+`irc_proxy = "127.0.0.1:9050"` under `[global]` sends every IRC connection
+through a SOCKS5 proxy, here Tor; `proxy = "..."` under a `[[servers]]` entry
+does so for that server, and `proxy = "none"` connects it directly. A login is
+written `user:password@host:port`. The proxy looks up the server's name, so
+`.onion` addresses work and no lookup happens on your side. DCC transfers are
+refused on such a connection because they would go around the proxy. The setting
+is for IRC only, not for the other protocols.
 
 The window list (`F4`: Auto / Visible / Hidden) shows a protocol badge,
 unread marks and the active window.
@@ -241,7 +274,8 @@ desktop notification through `notify-send` (libnotify) when it is installed.
 | Command | Description |
 |---------|-------------|
 | `/connect <protocol> <name\|address>` | Connect to a configured server or an address |
-| `/disconnect [protocol]` | Close every connection of that protocol, or all |
+| `/disconnect [protocol\|network]` | Close one IRC network, every connection of that protocol, or all |
+| `/network [name]` | List the IRC networks, or choose the one `Status` commands go to |
 | `/newconn [label] [protocol]` | New connection context |
 | `/server [server] [port]` | Change server address |
 | `/quit [reason]` | Disconnect everything and exit |
@@ -256,6 +290,7 @@ desktop notification through `notify-send` (libnotify) when it is installed.
 | `/query <name>` (`/open`) | Open a query window |
 | `/win [N]`, `/win list`, `/win new`, `/win close [name]`, `/win name <name>` | Window management |
 | `/winlist [auto\|visible\|hidden]` | Window list visibility |
+| `/search [-all] [text]` | Find text; without text, the next older match |
 | `/clear`, `/clearall` | Clear this window, or all |
 
 ### Channels and messages
@@ -362,6 +397,7 @@ nickname = "yournick"
 realname = "Your Name"
 log_level = "info"              # error | warn | info | debug | trace
 auto_connect = ["libera"]       # server names to connect at start-up
+# irc_proxy = "127.0.0.1:9050"  # SOCKS5 proxy for IRC, such as Tor
 
 [[servers]]
 name = "libera"
@@ -370,6 +406,8 @@ address = "irc.libera.chat:6697"
 tls = true
 auto_join = ["#rust", "#nirc"]
 auto_reconnect = true
+# proxy = "127.0.0.1:9050"      # SOCKS5 for this server; "none" for direct
+# history = 100                 # old messages to load per window, 0 for none
 
 [servers.extra]
 sasl_mechanism = "plain"        # plain | external

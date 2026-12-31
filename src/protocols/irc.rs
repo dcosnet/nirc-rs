@@ -310,6 +310,10 @@ pub struct IrcConfig {
     /// (server option `dcc_ip`). Defaults to the local address of the IRC
     /// connection; the listener always binds that local address.
     pub dcc_ip: Option<Ipv4Addr>,
+    /// SOCKS5 proxy to connect through.
+    pub proxy: Option<super::socks::Proxy>,
+    /// Messages of the server's or bouncer's history to ask for per window.
+    pub history: usize,
     /// Shared flag: when false, suppress JOIN/PART/QUIT/KICK notices.
     pub show_join_quit: Arc<AtomicBool>,
 }
@@ -507,6 +511,12 @@ struct ConnState {
     dcc_bind: Option<Ipv4Addr>,
     /// Address put in outgoing offers (`dcc_ip`, else `dcc_bind`).
     dcc_advertise: Option<Ipv4Addr>,
+    /// The connection goes through a proxy, which transfers would bypass.
+    proxied: bool,
+    /// Open batches of old messages, by reference.
+    replays: HashSet<String>,
+    /// How much history to ask for; 0 when the server has none.
+    history: usize,
     /// Whether our local client is currently marked AWAY. Updated optimistically
     /// on `/away` and confirmed by RPL_NOWAWAY (306) / RPL_UNAWAY (305).
     is_away: bool,
@@ -557,6 +567,7 @@ const WANTED_CAPS: &[&str] = &[
     "batch",               // batched replies (labeled-response, chathistory)
     "labeled-response",    // correlate request → reply (used by /markasread etc.)
     "chathistory",         // server-side channel history replay
+    "draft/chathistory",   // the name servers and soju use today
 ];
 
 /// What outlives a single connection.
@@ -722,7 +733,14 @@ async fn run_one_connection(
     let addr = format!("{}:{}", config.server, config.port);
     info!(%addr, %config.nickname, "Connecting to IRC");
 
-    let connect = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr));
+    let open = async {
+        match &config.proxy {
+            // The proxy looks up the name, so the lookup does not leak it.
+            Some(p) => p.connect(&config.server, config.port).await,
+            None => TcpStream::connect(&addr).await.map_err(Into::into),
+        }
+    };
+    let connect = tokio::time::timeout(CONNECT_TIMEOUT, open);
     let tcp = match while_offline(connect, config, session, cmd_rx).await {
         None => return ConnOutcome::CleanExit,
         Some(Err(_)) => return ConnOutcome::Error(anyhow::anyhow!("connect {addr}: no answer in 30s")),
@@ -731,6 +749,8 @@ async fn run_one_connection(
     };
     info!("Connected to {}", addr);
     let local_v4 = match tcp.local_addr().map(|a| a.ip()) {
+        // A direct transfer would go around the proxy.
+        _ if config.proxy.is_some() => None,
         Ok(std::net::IpAddr::V4(v4)) => Some(v4),
         _ => None,
     };
@@ -933,6 +953,8 @@ where
     }
     debug!("Sent registration commands");
 
+    let has_history = acked_caps.iter().any(|c| matches!(c.as_str(), "chathistory" | "draft/chathistory"));
+    let history = if has_history { config.history } else { 0 };
     let mut state = ConnState {
         joined_initial: false,
         current_nick: session.wanted_nick.clone(),
@@ -947,6 +969,9 @@ where
         dcc_events: config.transfer_tx.clone(),
         dcc_bind: local_v4,
         dcc_advertise: config.dcc_ip.or(local_v4),
+        proxied: config.proxy.is_some(),
+        replays: HashSet::new(),
+        history,
         is_away: false,
         away_message: None,
         nick_away: HashMap::new(),
@@ -1091,6 +1116,10 @@ where
                                     )).await;
                                 }
                                 send.extend(session.join_lines());
+                                if state.history > 0 {
+                                    let day = |d| (chrono::Utc::now() + chrono::Duration::days(d)).format("%Y-%m-%dT%H:%M:%S.000Z");
+                                    send.push(format!("CHATHISTORY TARGETS timestamp={} timestamp={} 20", day(1), day(-2)));
+                                }
                             }
                             for line in send {
                                 irc_write(&mut writer, &config.tx, &config.network_name, &format!("{line}\r\n"), &line).await;
@@ -1789,6 +1818,12 @@ async fn handle_command<W: AsyncWrite + Unpin>(
         }
         IrcCommand::DccAccept { offer_id, save_dir } => {
             if let Some((sender, offer)) = state.dcc_offers.remove(&offer_id) {
+                if state.proxied {
+                    if let Some(events) = &state.dcc_events {
+                        let _ = events.send(DccEvent::Failed { id: offer_id, error: "a direct transfer would go around the proxy".to_owned() });
+                    }
+                    return;
+                }
                 start_dcc_receive(offer_id, sender, offer, &save_dir, state);
             }
         }
@@ -1925,6 +1960,37 @@ async fn handle_irc_message(
         .unwrap_or_else(chrono::Utc::now);
     let has_server_time = tags.contains_key("time");
 
+    if tags.get("batch").is_some_and(|b| state.replays.contains(b)) {
+        let text = trailing.unwrap_or("");
+        match command {
+            "PRIVMSG" | "NOTICE" => {
+                let is_own = state.caps.nick_eq(sender, nickname);
+                let talk = if to_me && !is_own { sender } else { source };
+                let action = text.strip_prefix("\x01ACTION ").map(|t| t.trim_end_matches('\x01'));
+                // Old requests are not answered.
+                if action.is_none() && text.starts_with('\x01') { return; }
+                // Notices of services and servers to us are not a conversation.
+                if command == "NOTICE" && to_me { return; }
+                let mut msg = match action {
+                    Some(a) => ChatMessage::action(ProtocolType::Irc, talk, sender, a, is_own),
+                    None => ChatMessage::text(ProtocolType::Irc, talk, sender, text, is_own),
+                };
+                if command == "NOTICE" { msg.kind = MessageKind::Notice; }
+                else if to_me && !is_own { msg.kind = MessageKind::Private; }
+                msg.replay = true;
+                let _ = tx.send(msg.with_timestamp(msg_timestamp).with_remote_ts_if(has_server_time)).await;
+            }
+            // Who wrote to us in private lately.
+            "CHATHISTORY" if source.eq_ignore_ascii_case("TARGETS") => {
+                if let Some(who) = params.get(1).filter(|w| !w.starts_with(['#', '&', '!', '+'])) {
+                    raw_lines.push(format!("CHATHISTORY LATEST {who} * {}\r\n", state.history));
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
     match command {
         "PRIVMSG" => {
             // Probes and file offers sent to us are shown with the network's
@@ -1996,7 +2062,7 @@ async fn handle_irc_message(
                 return;
             }
             let kind = if private { MessageKind::Private } else { MessageKind::Text };
-            let _ = tx.send(ChatMessage { id: ChatMessage::new_id(), protocol: ProtocolType::Irc, kind, source: talk.to_owned(), sender: sender.to_owned(), body, timestamp: msg_timestamp, is_own, remote_ts: has_server_time }).await;
+            let _ = tx.send(ChatMessage { id: ChatMessage::new_id(), protocol: ProtocolType::Irc, kind, source: talk.to_owned(), sender: sender.to_owned(), body, timestamp: msg_timestamp, is_own, remote_ts: has_server_time , network: None, replay: false}).await;
         }
         "NOTICE" => {
             let target = if to_me { server } else { source };
@@ -2032,6 +2098,10 @@ async fn handle_irc_message(
             let is_self = state.caps.nick_eq(sender, nickname);
             if !state.show_join_quit.load(Ordering::Relaxed) && !is_self {
                 return;
+            }
+            if is_self && state.history > 0 {
+                let ch = if source.is_empty() { trailing.unwrap_or("") } else { source };
+                raw_lines.push(format!("CHATHISTORY LATEST {ch} * {}\r\n", state.history));
             }
             let extended = state.acked_caps.iter().any(|c| c.eq_ignore_ascii_case("extended-join"));
             // Some servers send the channel as the last parameter: JOIN :#chan
@@ -2210,7 +2280,18 @@ async fn handle_irc_message(
         // spammed the channel every time someone's client sent typing
         // indicators or a reaction — exactly the noise users were reporting.
         // Bookkeeping around other messages.
-        "BATCH" | "CAP" => {}
+        // Old messages come in a batch, from the server or a bouncer.
+        "BATCH" => {
+            if let Some(name) = source.strip_prefix('+') {
+                let kind = params.get(1).copied().or(trailing).unwrap_or("");
+                if matches!(kind, "chathistory" | "draft/chathistory" | "draft/chathistory-targets" | "znc.in/playback") {
+                    state.replays.insert(name.to_owned());
+                }
+            } else if let Some(name) = source.strip_prefix('-') {
+                state.replays.remove(name);
+            }
+        }
+        "CAP" => {}
         "TAGMSG" => {
             debug!(%sender, tags = ?tags, "TAGMSG received");
             // Try to render a recognized tag. If none is recognized, the
@@ -2600,6 +2681,7 @@ async fn start_dcc_send<W: AsyncWrite + Unpin>(
     state: &ConnState,
 ) -> anyhow::Result<()> {
     let events = state.dcc_events.clone().ok_or_else(|| anyhow::anyhow!("file transfers are not enabled"))?;
+    if state.proxied { anyhow::bail!("a direct transfer would go around the proxy"); }
     let (bind, advertise) = state.dcc_bind.zip(state.dcc_advertise).ok_or_else(|| {
         anyhow::anyhow!("DCC needs an IPv4 connection to the server (or set dcc_ip for this server)")
     })?;
@@ -2649,7 +2731,7 @@ mod tests {
             username: None, realname: None, password: None, use_tls: false,
             channels: vec!["#conf".into(), "#key secret".into()], tx,
             client_cert: None, client_key: None, sasl_mechanism: None, sasl_username: None, sasl_password: None,
-            sasl_client_cert: None, auto_reconnect: true, transfer_tx: None, dcc_ip: None,
+            sasl_client_cert: None, auto_reconnect: true, transfer_tx: None, dcc_ip: None, proxy: None, history: 100,
             show_join_quit: Arc::new(AtomicBool::new(true)),
         }
     }

@@ -34,6 +34,8 @@ pub struct Tab {
     pub title: String,
     pub protocol: ProtocolType,
     pub is_server: bool,
+    /// The IRC network this window is on; `None` until it is known.
+    pub network: Option<String>,
     messages: Vec<ChatMessage>,
     unread: usize,
     pub input: String,
@@ -100,6 +102,14 @@ pub struct Tab {
     members: BTreeSet<String>,
 }
 
+/// Whether `text` is in what someone said or in their name, regardless of
+/// case, colours and bold. The client's own notices do not count.
+pub fn contains_text(msg: &ChatMessage, text: &str) -> bool {
+    if msg.sender.is_empty() { return false; }
+    let text = text.to_lowercase();
+    crate::core::format::strip(&msg.body).to_lowercase().contains(&text) || msg.sender.to_lowercase().contains(&text)
+}
+
 impl Tab {
     /// Hard cap on the number of messages retained in memory per tab.
     ///
@@ -118,7 +128,7 @@ impl Tab {
     pub const MAX_MESSAGES: usize = 10_000;
 
     pub fn new(id: String, title: String, protocol: ProtocolType, is_server: bool) -> Self {
-        Self { id, title, protocol, is_server, messages: Vec::new(), unread: 0, input: String::new(), input_cursor: 0, last_activity: None, joined: false, hidden: false, cmd_history: VecDeque::new(), history_pos: None, _history_saved_input: None, highlights: 0, scroll: 0, waiting: 0, waiting_seq: 0, members: BTreeSet::new() }
+        Self { id, title, protocol, is_server, network: None, messages: Vec::new(), unread: 0, input: String::new(), input_cursor: 0, last_activity: None, joined: false, hidden: false, cmd_history: VecDeque::new(), history_pos: None, _history_saved_input: None, highlights: 0, scroll: 0, waiting: 0, waiting_seq: 0, members: BTreeSet::new() }
     }
     pub fn push(&mut self, msg: ChatMessage) {
         if msg.kind != MessageKind::Error { self.unread += 1; }
@@ -142,6 +152,31 @@ impl Tab {
             let excess = self.messages.len() - Self::MAX_MESSAGES;
             self.messages.drain(0 .. excess);
         }
+    }
+    /// Put a message from the server's history where it belongs in time.
+    /// False if the window has it already.
+    pub fn insert_replayed(&mut self, msg: ChatMessage) -> bool {
+        let same = |m: &ChatMessage| {
+            // Our own clock can differ a little from the server's.
+            let slack = if m.remote_ts { 1 } else { 10 };
+            m.body == msg.body && m.sender.eq_ignore_ascii_case(&msg.sender)
+                && (m.timestamp - msg.timestamp).num_milliseconds().abs() <= slack * 1000
+        };
+        if self.messages.iter().any(same) { return false; }
+        let spoken = |m: &ChatMessage| matches!(m.kind, MessageKind::Text | MessageKind::Action | MessageKind::Private);
+        // Missed since last time, unless it is the first visit.
+        let missed = !msg.is_own && spoken(&msg) && self.messages.iter().any(|m| spoken(m) && m.timestamp < msg.timestamp);
+        let at = self.messages.iter().rposition(|m| m.timestamp <= msg.timestamp).map_or(0, |i| i + 1);
+        if self.scroll > 0 && at + self.scroll > self.messages.len() { self.scroll += 1; }
+        self.messages.insert(at, msg);
+        if missed { self.unread += 1; }
+        if self.messages.len() > Self::MAX_MESSAGES { self.messages.remove(0); }
+        missed
+    }
+    /// The newest message that contains `text`, older than message `before`.
+    pub fn find_text(&self, text: &str, before: Option<&str>) -> Option<usize> {
+        let end = before.and_then(|id| self.messages.iter().rposition(|m| m.id == id)).unwrap_or(self.messages.len());
+        self.messages[..end].iter().rposition(|m| contains_text(m, text))
     }
     /// Mark that the user typed or sent something in this tab. Used on the
     /// `InputAction::SendMessage` path so a tab the user is actively typing
@@ -192,9 +227,21 @@ impl Tab {
     /// `true` if this tab is a channel (IRC `#…` / `!…`, or any source that
     /// starts with one of the IRC chantypes).
     pub fn is_channel(&self) -> bool {
-        self.id.rsplit_once(':')
-            .map(|(_, src)| src.starts_with('#') || src.starts_with('!'))
-            .unwrap_or(false)
+        // A network's name can hold a port ("#rust@irc.example.org:6697").
+        let source = if self.protocol == ProtocolType::Irc { self.id.split_once(':') } else { self.id.rsplit_once(':') };
+        source.is_some_and(|(_, src)| src.starts_with('#') || src.starts_with('!'))
+    }
+    /// What the window is called after the protocol: "#rust", or
+    /// "#rust@oftc" when another network's #rust is open too.
+    pub fn target(&self) -> &str {
+        self.id.split_once(':').map_or(self.id.as_str(), |(_, s)| s)
+    }
+    /// The target with its network, for commands to go to the right one.
+    pub fn address(&self) -> String {
+        match &self.network {
+            Some(n) if !self.target().ends_with(&format!("@{n}")) => format!("{}@{n}", self.target()),
+            _ => self.target().to_owned(),
+        }
     }
     /// Whether this tab should appear in the winlist (right-side panel).
     ///
@@ -247,6 +294,10 @@ pub struct App {
     highlight_nicks: HashSet<String>,
     /// Networks connected so far, oldest first.
     networks: Vec<(ProtocolType, String)>,
+    /// The IRC network that commands typed in Status go to.
+    irc_network: Option<String>,
+    /// Your nickname on each IRC network, where it is not the usual one.
+    network_nicks: HashMap<String, String>,
     /// Counts messages from people; see `Tab::waiting_seq`.
     arrivals: u64,
     /// Ctrl-N is working through the waiting windows.
@@ -267,8 +318,8 @@ struct Completion {
 const COMMANDS: &[&str] = &[
     "/acceptfile", "/alias", "/away", "/bind", "/clear", "/clearall", "/close", "/connect", "/ctcp", "/deop",
     "/disconnect", "/dm", "/echo", "/eval", "/get", "/help", "/ignore", "/image", "/info", "/invite", "/join",
-    "/jump", "/jumpback", "/kick", "/kill", "/kline", "/list", "/load", "/me", "/mode", "/msg", "/names", "/nick",
-    "/notice", "/op", "/oper", "/part", "/plugins", "/query", "/quit", "/raw", "/save", "/say", "/set", "/source",
+    "/jump", "/jumpback", "/kick", "/kill", "/kline", "/list", "/load", "/me", "/mode", "/msg", "/names", "/network", "/nick",
+    "/notice", "/op", "/oper", "/part", "/plugins", "/query", "/quit", "/raw", "/save", "/search", "/say", "/set", "/source",
     "/topic", "/transfers", "/unalias", "/unbind", "/unblock", "/unkline", "/url", "/vault", "/version", "/video",
     "/wallops", "/watch", "/who", "/whois", "/win", "/winlist", "/xfer",
 ];
@@ -288,7 +339,7 @@ impl App {
     pub fn new(nickname: String) -> Self {
         let mut highlight_nicks = HashSet::new();
         highlight_nicks.insert(nickname.to_lowercase());
-        Self { tabs: Vec::new(), active_tab: 0, tab_index: HashMap::new(), nickname, highlight_nicks, networks: Vec::new(), arrivals: 0, catching_up: false, completion: None }
+        Self { tabs: Vec::new(), active_tab: 0, tab_index: HashMap::new(), nickname, highlight_nicks, networks: Vec::new(), irc_network: None, network_nicks: HashMap::new(), arrivals: 0, catching_up: false, completion: None }
     }
     /// Update the highlight-nick set. Called whenever the user's nickname
     /// changes or extra highlight words are added/removed. The nicks are
@@ -322,6 +373,81 @@ impl App {
     pub fn status_tab(&mut self) -> usize {
         self.ensure_tab(ProtocolType::Irc, "Status", "Status", true)
     }
+    /// The IRC network of the active window, or the one Status stands for.
+    pub fn current_network(&self) -> Option<&str> {
+        let tab = self.active_tab();
+        if tab.protocol != ProtocolType::Irc { return None; }
+        tab.network.as_deref().or(self.irc_network.as_deref())
+    }
+    /// The IRC network that commands typed in Status go to.
+    pub fn status_network(&self) -> Option<&str> { self.irc_network.as_deref() }
+    /// Let commands typed in Status go to this IRC network. False if there
+    /// is no connection of that name.
+    pub fn use_network(&mut self, name: &str) -> bool {
+        let Some((_, n)) = self.networks.iter().find(|(p, n)| *p == ProtocolType::Irc && n.eq_ignore_ascii_case(name)) else { return false };
+        self.irc_network = Some(n.clone());
+        let status = self.status_tab();
+        self.tabs[status].protocol = ProtocolType::Irc;
+        true
+    }
+    /// Forget a network that was disconnected.
+    pub fn remove_network(&mut self, protocol: ProtocolType, name: &str) {
+        self.networks.retain(|(p, n)| *p != protocol || n != name);
+        self.network_nicks.remove(name);
+        for t in self.tabs.iter_mut().filter(|t| protocol == ProtocolType::Irc && t.network.as_deref() == Some(name)) {
+            t.mark_parted();
+        }
+        if self.irc_network.as_deref() == Some(name) {
+            self.irc_network = self.networks.iter().rev().find(|(p, _)| *p == ProtocolType::Irc).map(|(_, n)| n.clone());
+        }
+    }
+    /// Your nickname in the active window.
+    pub fn nick(&self) -> &str {
+        self.current_network().and_then(|n| self.network_nicks.get(n)).unwrap_or(&self.nickname)
+    }
+    /// Your nickname on `network` changed.
+    pub fn set_network_nick(&mut self, network: &str, nick: &str) {
+        self.network_nicks.insert(network.to_owned(), nick.to_owned());
+    }
+    /// All your nicknames.
+    pub fn nicks(&self) -> HashSet<String> {
+        self.network_nicks.values().chain([&self.nickname]).cloned().collect()
+    }
+    /// The name of the window for `target` on `network`: the target itself,
+    /// with the network added if another one has a window of that name.
+    pub fn window_name(&self, protocol: ProtocolType, network: Option<&str>, target: &str) -> String {
+        let Some(network) = network.filter(|_| protocol == ProtocolType::Irc && target != "Status") else { return target.to_owned() };
+        let full = format!("{target}@{network}");
+        let taken = || self.find_tab(protocol, target)
+            .is_some_and(|i| self.tabs[i].network.as_deref().is_some_and(|n| n != network));
+        if self.find_tab(protocol, &full).is_some() || taken() { full } else { target.to_owned() }
+    }
+    /// Open a window by name, on the network of the active window unless the
+    /// name says another ("bob@oftc").
+    pub fn open_window(&mut self, protocol: ProtocolType, name: &str) -> usize {
+        if let Some(i) = self.find_tab(protocol, name) {
+            let here = self.current_network();
+            if self.tabs[i].network.is_none() || here.is_none() || self.tabs[i].network.as_deref() == here || name.contains('@') { return i; }
+        }
+        let named = self.networks.iter().filter(|(p, _)| *p == protocol)
+            .find_map(|(_, n)| name.strip_suffix(n.as_str())?.strip_suffix('@').map(|t| (t.to_owned(), n.clone())));
+        let (target, network) = match named {
+            Some((t, n)) => (t, Some(n)),
+            None => (name.to_owned(), self.current_network().map(str::to_owned)),
+        };
+        let window = self.window_name(protocol, network.as_deref(), &target);
+        let idx = self.ensure_tab(protocol, &window, &window, false);
+        if protocol == ProtocolType::Irc && self.tabs[idx].network.is_none() { self.tabs[idx].network = network; }
+        idx
+    }
+    /// `msg` as it is logged: under the name of its window.
+    pub fn logged(&self, msg: &ChatMessage) -> ChatMessage {
+        let mut m = msg.clone();
+        if !self.is_status_source(m.protocol, &m.source) {
+            m.source = self.window_name(m.protocol, m.network.as_deref(), &m.source);
+        }
+        m
+    }
     /// Networks connected so far, oldest first.
     pub fn networks(&self) -> &[(ProtocolType, String)] { &self.networks }
     /// Note a connected network and return the window to show for it: Status,
@@ -331,6 +457,7 @@ impl App {
         if !self.networks.iter().any(|(p, n)| *p == protocol && n == name) {
             self.networks.push((protocol, name.to_owned()));
         }
+        if protocol == ProtocolType::Irc { self.irc_network = Some(name.to_owned()); }
         if is_chat_room(protocol) {
             let idx = self.ensure_tab(protocol, name, name, true);
             self.tabs[idx].is_server = true;
@@ -349,19 +476,22 @@ impl App {
     }
     /// The protocol and target of the window `msg` belongs in.
     pub fn window_for(&self, msg: &ChatMessage) -> (ProtocolType, String) {
+        let name = |target: &str| self.window_name(msg.protocol, msg.network.as_deref(), target);
         let shown = |target: &str| {
-            self.find_tab(msg.protocol, target).is_some_and(|i| self.tabs[i].is_in_winlist())
+            self.find_tab(msg.protocol, &name(target)).is_some_and(|i| i == self.active_tab || self.tabs[i].is_in_winlist())
         };
         let status = || (ProtocolType::Irc, "Status".to_owned());
-        let own = || (msg.protocol, msg.source.clone());
+        let own = || (msg.protocol, name(&msg.source));
+        // A connection's last words come after it was taken off the list.
+        let about_connection = self.is_status_source(msg.protocol, &msg.source) || msg.network.as_ref() == Some(&msg.source);
         match msg.kind {
-            MessageKind::Private if !msg.is_own => (msg.protocol, msg.sender.clone()),
+            MessageKind::Private if !msg.is_own => (msg.protocol, name(&msg.sender)),
             // An error about a window that is not open would never be seen there.
             MessageKind::Error if !shown(&msg.source) => status(),
             // A notice sent to you by someone you have a window with.
-            MessageKind::Notice if self.is_status_source(msg.protocol, &msg.source)
-                && !msg.sender.is_empty() && shown(&msg.sender) => (msg.protocol, msg.sender.clone()),
-            _ if self.is_status_source(msg.protocol, &msg.source) => status(),
+            MessageKind::Notice if about_connection
+                && !msg.sender.is_empty() && shown(&msg.sender) => (msg.protocol, name(&msg.sender)),
+            _ if about_connection => status(),
             _ => own(),
         }
     }
@@ -370,12 +500,15 @@ impl App {
         let (protocol, target) = self.window_for(msg);
         if protocol == ProtocolType::Irc && target == "Status" { return self.status_tab(); }
         let title = if target.starts_with('#') || target.starts_with('!') { target.clone() } else { format!("{} ({})", target, protocol.label()) };
-        self.ensure_tab(protocol, &target, &title, false)
+        let idx = self.ensure_tab(protocol, &target, &title, false);
+        if self.tabs[idx].network.is_none() { self.tabs[idx].network.clone_from(&msg.network); }
+        idx
     }
     /// With several networks, a line in Status says which one it is from.
     fn label_status_line(&self, msg: &mut ChatMessage) {
         if self.networks.len() < 2 { return; }
-        let network = self.networks.iter().find(|(p, n)| *p == msg.protocol && *n == msg.source);
+        let source = msg.network.as_ref().unwrap_or(&msg.source);
+        let network = self.networks.iter().find(|(p, n)| *p == msg.protocol && n == source);
         if let Some((_, name)) = network {
             msg.body = format!("[{name}] {}", msg.body);
         } else if msg.protocol != ProtocolType::Irc {
@@ -626,6 +759,21 @@ impl App {
             self.tabs[idx].record_highlight();
         }
     }
+    /// A message from the server's history. Returns whether it was new.
+    pub fn route_replay(&mut self, msg: ChatMessage) -> bool {
+        let idx = self.window_index(&msg);
+        let mention = self.is_highlight_message(&msg) || msg.kind == MessageKind::Private;
+        let count = self.tabs[idx].messages.len();
+        let missed = self.tabs[idx].insert_replayed(msg);
+        if idx == self.active_tab { self.tabs[idx].mark_read(); }
+        else if missed {
+            self.arrivals += 1;
+            self.tabs[idx].waiting += 1;
+            self.tabs[idx].waiting_seq = self.arrivals;
+            if mention { self.tabs[idx].record_highlight(); }
+        }
+        missed || self.tabs[idx].messages.len() != count
+    }
     pub fn insert_char(&mut self, c: char) {
         let tab = self.active_tab_mut();
         // Any typing while browsing history exits history mode so the
@@ -760,7 +908,7 @@ impl App {
             let end = if start == 0 { ": " } else { " " };
             let talk = |m: &&ChatMessage| !m.is_own && !m.sender.is_empty() && m.kind != MessageKind::Alert;
             for m in tab.messages.iter().rev().take(1000).filter(talk) { add(&m.sender, end); }
-            for n in tab.members.iter().filter(|n| !n.eq_ignore_ascii_case(&self.nickname)) { add(n, end); }
+            for n in tab.members.iter().filter(|n| !n.eq_ignore_ascii_case(self.nick())) { add(n, end); }
         }
         let Some(first) = words.first().cloned() else { return };
         self.completion = Some(Completion { start, words, at: 0 });
@@ -800,17 +948,18 @@ impl App {
             return false;
         };
         if who.contains(' ') { return false; }
-        let query = format!("{}:{who}", msg.protocol.tag());
+        let query = format!("{}:{}", msg.protocol.tag(), self.window_name(msg.protocol, msg.network.as_deref(), who));
         let mut found = false;
         for tab in &mut self.tabs {
             if tab.protocol != msg.protocol || !tab.is_in_winlist() { continue; }
+            if msg.network.is_some() && tab.network.is_some() && tab.network != msg.network { continue; }
             if tab.members.remove(who) {
                 if let Some(new) = &renamed { tab.members.insert(new.clone()); }
             } else if tab.id != query {
                 continue;
             }
             let mut copy = msg.clone();
-            copy.source = tab.id.split_once(':').map_or("", |(_, s)| s).to_owned();
+            copy.source = tab.target().to_owned();
             tab.push(copy);
             found = true;
         }
@@ -1302,6 +1451,116 @@ mod tests {
         app.route_message(ChatMessage::notice(ProtocolType::Matrix, "", "synced"));
         let bodies: Vec<&str> = app.tab_at(0).unwrap().messages().iter().map(|m| m.body.as_str()).collect();
         assert_eq!(bodies, ["[oftc] hi", "local", "[Matrix] synced"]);
+    }
+
+    #[test]
+    fn history_from_the_server_fills_the_gaps() {
+        let mut app = irc_app(1);
+        let at = |s: i64| chrono::DateTime::from_timestamp(1_800_000_000 + s, 0).unwrap();
+        let said = |who: &str, body: &str, s: i64, remote: bool| {
+            let mut m = ChatMessage::text(ProtocolType::Irc, "#0", who, body, who == "tester").with_timestamp(at(s)).with_remote_ts_if(remote);
+            m.replay = remote;
+            m
+        };
+        let tab = app.find_tab(ProtocolType::Irc, "#0").unwrap();
+        app.tabs[tab].clear();
+        // Seen live, with the local clock some seconds off.
+        app.route_message(said("bob", "one", 3, false));
+        app.route_message(said("tester", "mine", 63, false));
+        app.route_message(said("bob", "live", 500, false));
+        app.tabs[tab].mark_read();
+        let replay = [("BOB", "one", 0), ("tester", "mine", 60), ("ann", "missed", 100), ("ann", "missed", 200), ("bob", "live", 498)];
+        let new: Vec<bool> = replay.iter().map(|(w, b, s)| app.route_replay(said(w, b, *s, true))).collect();
+        assert_eq!(new, [false, false, true, true, false]);
+        let bodies: Vec<&str> = app.tabs[tab].messages().iter().map(|m| m.body.as_str()).collect();
+        assert_eq!(bodies, ["one", "mine", "missed", "missed", "live"]);
+        assert_eq!((app.tabs[tab].unread_count(), app.tabs[tab].waiting_count()), (2, 4));
+        // The same again, as after a reconnect: nothing new.
+        assert!(replay.iter().all(|(w, b, s)| !app.route_replay(said(w, b, *s, true))));
+        // Everything is older than what is there: shown, but not "missed".
+        assert!(app.route_replay(said("eve", "early", -50, true)));
+        assert_eq!((app.tabs[tab].messages()[0].body.as_str(), app.tabs[tab].unread_count()), ("early", 2));
+    }
+
+    #[test]
+    fn search_goes_from_new_to_old() {
+        let mut app = irc_app(1);
+        app.switch_tab(1);
+        for t in ["Rust one", "two", "\u{2}ru\u{2}st three", "four"] {
+            app.route_message(ChatMessage::text(ProtocolType::Irc, "#0", "bob", t, false));
+        }
+        let tab = app.active_tab();
+        let a = tab.find_text("RUST", None).unwrap();
+        assert!(tab.messages()[a].body.ends_with("three"));
+        let b = tab.find_text("RUST", Some(&tab.messages()[a].id)).unwrap();
+        assert_eq!(tab.messages()[b].body, "Rust one");
+        assert_eq!(tab.find_text("RUST", Some(&tab.messages()[b].id)), None);
+        assert!(tab.find_text("bob", None).is_some(), "names count too");
+    }
+
+    #[test]
+    fn the_same_channel_on_two_networks() {
+        let on = |net: &str, m: ChatMessage| m.on_network(Some(net));
+        let mut app = irc_app(0);
+        app.add_network(ProtocolType::Irc, "oftc");
+        for net in ["libera", "oftc"] {
+            app.route_message(on(net, ChatMessage::notice(ProtocolType::Irc, "#rust", "You joined #rust")));
+            app.route_message(on(net, ChatMessage::notice(ProtocolType::Irc, "#rust", "Users: bob")));
+            app.route_message(on(net, ChatMessage::text(ProtocolType::Irc, "#rust", "bob", net, false)));
+        }
+        let a = app.find_tab(ProtocolType::Irc, "#rust").unwrap();
+        let b = app.find_tab(ProtocolType::Irc, "#rust@oftc").unwrap();
+        assert_eq!(app.tab_count(), 3);
+        let last = |app: &App, i: usize| app.tab_at(i).unwrap().messages().last().unwrap().body.clone();
+        assert_eq!((last(&app, a), last(&app, b)), ("libera".into(), "oftc".into()));
+        assert!(app.tab_at(b).unwrap().is_channel() && app.tab_at(b).unwrap().is_in_winlist());
+        assert_eq!((app.tab_at(a).unwrap().address(), app.tab_at(b).unwrap().address()), ("#rust@libera".into(), "#rust@oftc".into()));
+        // Someone leaving one network is still on the other.
+        app.route_message(on("oftc", ChatMessage::notice(ProtocolType::Irc, "oftc", "bob quit: bye")));
+        assert_eq!((last(&app, a), last(&app, b)), ("libera".into(), "bob quit: bye".into()));
+        // What you say appears in the window you say it in.
+        app.switch_tab(b);
+        assert_eq!(app.current_network(), Some("oftc"));
+        app.route_message(on("oftc", ChatMessage::text(ProtocolType::Irc, "#rust@oftc", "me", "mine", true)));
+        assert_eq!(last(&app, b), "mine");
+        assert_eq!(app.logged(&on("oftc", ChatMessage::text(ProtocolType::Irc, "#rust", "bob", "x", false))).source, "#rust@oftc");
+        // Private messages from two people of the same name.
+        for net in ["libera", "oftc"] {
+            let mut m = ChatMessage::text(ProtocolType::Irc, "me", "ann", net, false);
+            m.kind = MessageKind::Private;
+            app.route_message(on(net, m));
+        }
+        assert!(app.find_tab(ProtocolType::Irc, "ann").is_some() && app.find_tab(ProtocolType::Irc, "ann@oftc").is_some());
+        assert_eq!(app.tab_count(), 5);
+        // Closing the first leaves the name to the second.
+        app.close_or_hide_tab(a);
+        app.route_message(on("oftc", ChatMessage::text(ProtocolType::Irc, "#rust", "bob", "again", false)));
+        assert_eq!(app.tab_count(), 4);
+    }
+
+    #[test]
+    fn a_window_opens_on_the_network_you_are_on() {
+        let mut app = irc_app(0);
+        app.add_network(ProtocolType::Irc, "irc.oftc.net:6697");
+        assert_eq!(app.current_network(), Some("irc.oftc.net:6697"), "Status: the latest");
+        assert!(app.use_network("Libera") && !app.use_network("nowhere"));
+        let bob = app.open_window(ProtocolType::Irc, "bob");
+        assert_eq!(app.tab_at(bob).unwrap().address(), "bob@libera");
+        let other = app.open_window(ProtocolType::Irc, "bob@irc.oftc.net:6697");
+        assert_ne!(bob, other);
+        assert_eq!(app.tab_at(other).unwrap().address(), "bob@irc.oftc.net:6697");
+        app.switch_tab(other);
+        assert_eq!(app.open_window(ProtocolType::Irc, "bob"), other);
+        app.set_network_nick("irc.oftc.net:6697", "me_");
+        assert_eq!(app.nick(), "me_");
+        app.switch_tab(bob);
+        assert_eq!(app.nick(), "tester");
+        app.remove_network(ProtocolType::Irc, "libera");
+        let count = app.tab_count();
+        app.route_message(ChatMessage::notice(ProtocolType::Irc, "libera", "Connection closed").on_network(Some("libera")));
+        assert_eq!(app.tab_count(), count);
+        app.switch_tab(0);
+        assert_eq!(app.current_network(), Some("irc.oftc.net:6697"));
     }
 
     #[test]

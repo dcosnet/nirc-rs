@@ -515,7 +515,7 @@ pub fn render_top_status_bar_naim(area: Rect, buf: &mut Buffer, app: &App, palet
     // ── Nickname ────────────────────────────────────────────────────
     put_sep!(x);
     let nick_style = NaimStyle::bold_pair(palette.self_fg, palette.statusbar_bg);
-    let nick = truncate_to_width(&app.nickname, 16);
+    let nick = truncate_to_width(app.nick(), 16);
     if x + nick.chars().count() as u16 <= max_x {
         buf.set_string(x, area.y, &nick, nick_style);
         x += nick.chars().count() as u16;
@@ -711,7 +711,7 @@ pub fn render_status_bar_naim(
         buf.set_string(x, area.y, STATUS_SEP, sep_style);
         x += STATUS_SEP.chars().count() as u16;
     }
-    let nick_label = format!("Nick: {}", truncate_to_width(&app.nickname, 16));
+    let nick_label = format!("Nick: {}", truncate_to_width(app.nick(), 16));
     if x + nick_label.chars().count() as u16 <= max_x {
         buf.set_string(x, area.y, &nick_label, NaimStyle::pair(palette.self_fg, palette.statusbar_bg));
         x += nick_label.chars().count() as u16;

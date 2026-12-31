@@ -207,11 +207,14 @@ pub struct GlobalConfig {
     /// Auto-connect to servers on startup.
     #[serde(default)]
     pub auto_connect: Vec<String>,
+    /// SOCKS5 proxy for IRC connections, such as "127.0.0.1:9050" for Tor.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub irc_proxy: String,
 }
 
 impl Default for GlobalConfig {
     fn default() -> Self {
-        Self { nickname: default_nick(), realname: default_realname(), log_level: default_log_level(), auto_connect: Vec::new() }
+        Self { nickname: default_nick(), realname: default_realname(), log_level: default_log_level(), auto_connect: Vec::new(), irc_proxy: String::new() }
     }
 }
 
@@ -241,6 +244,14 @@ pub struct ServerEntry {
     /// exponential backoff. Per-protocol override of the global default.
     #[serde(default = "default_true")]
     pub auto_reconnect: bool,
+    /// IRC: SOCKS5 proxy for this server, instead of `irc_proxy`; "none"
+    /// for a direct connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    /// IRC: messages of server or bouncer history to load per window
+    /// (default 100, 0 for none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<usize>,
     /// Extra protocol-specific fields.
     #[serde(default)]
     pub extra: HashMap<String, String>,
@@ -615,6 +626,13 @@ mod tests {
         assert!(t.auto_accepts("alice") && !t.auto_accepts("bob"));
     }
     use super::*;
+
+    #[test]
+    fn a_proxy_is_read_wherever_it_is_written() {
+        let c: NaimConfig = toml::from_str("[global]\nirc_proxy = \"127.0.0.1:9050\"\n[[servers]]\nname = \"a\"\nprotocol = \"irc\"\naddress = \"a:1\"\nproxy = \"none\"\nhistory = 0\n").unwrap();
+        assert_eq!(c.global.irc_proxy, "127.0.0.1:9050");
+        assert_eq!((c.servers[0].proxy.as_deref(), c.servers[0].history), (Some("none"), Some(0)));
+    }
 
     #[test]
     fn default_config_roundtrip() {

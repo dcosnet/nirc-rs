@@ -10,6 +10,7 @@ pub mod discord;
 // IRC is always compiled — it's the base protocol.
 pub mod irc;
 pub mod dcc;
+pub mod socks;
 #[cfg(feature = "matrix")]
 pub mod matrix;
 #[cfg(feature = "stoat")]

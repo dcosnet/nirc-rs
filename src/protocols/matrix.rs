@@ -341,6 +341,8 @@ async fn handle_room_message(
             timestamp: ts,
             is_own,
             remote_ts: true, // Matrix always provides server timestamps
+            network: None,
+            replay: false,
         },
         MessageType::Emote(emote) => ChatMessage {
             id: event_id,
@@ -351,7 +353,7 @@ async fn handle_room_message(
             body: emote.body.clone(),
             timestamp: ts,
             is_own,
-            remote_ts: true,
+            remote_ts: true, network: None, replay: false,
         },
         MessageType::Notice(notice) => ChatMessage {
             id: event_id,
@@ -362,7 +364,7 @@ async fn handle_room_message(
             body: notice.body.clone(),
             timestamp: ts,
             is_own,
-            remote_ts: true,
+            remote_ts: true, network: None, replay: false,
         },
         MessageType::File(file) => {
             let filename = file.filename().to_owned();
@@ -381,7 +383,7 @@ async fn handle_room_message(
                 body: file.body.clone(),
                 timestamp: ts,
                 is_own,
-                remote_ts: true,
+                remote_ts: true, network: None, replay: false,
             }
         }
         MessageType::Image(image) => {
@@ -401,7 +403,7 @@ async fn handle_room_message(
                 body: image.body.clone(),
                 timestamp: ts,
                 is_own,
-                remote_ts: true,
+                remote_ts: true, network: None, replay: false,
             }
         }
         // Audio, Video, Location, etc. — emit as a generic notice.

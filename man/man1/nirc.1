@@ -1,7 +1,7 @@
 .\" nirc-rs
 .\" Copyright (C) 2025-2026 Jeremy Anderson
 .\" SPDX-License-Identifier: GPL-3.0-or-later
-.TH NIRC 1 "2026-12-30" "nirc-rs 0.17.0" "User Commands"
+.TH NIRC 1 "2026-12-31" "nirc-rs 0.18.0" "User Commands"
 .SH NAME
 nirc-rs \- multi-protocol terminal chat client (IRC, Matrix, ADC/DC++, Discord, Stoat, DCTS)
 .SH SYNOPSIS
@@ -108,8 +108,19 @@ plugin command of that name, or is reported; it is never sent as chat.
 .BI /connect " protocol name|address"
 Connect to a configured server, or to an address.
 .TP
-.BI /disconnect " [protocol]"
-Close the connections of that protocol, or all.
+.BI /disconnect " [protocol|network]"
+Close one IRC network, the connections of that protocol, or all.
+.TP
+.BI /network " [name]"
+List the IRC networks, or choose the one that commands typed in Status go to.
+In any command,
+.I #channel@network
+names a channel on another network.
+.TP
+.BI /search " [-all] [text]"
+Go to the newest message with this text; without text, to the next older one.
+.B \-all
+lists the matches of all windows.
 .TP
 .BI /newconn " [label] [protocol]"
 New connection context.
@@ -240,6 +251,18 @@ theme = "default"
 download_dir = "~/Downloads"
 auto_accept_from = []
 .fi
+.PP
+IRC through a SOCKS5 proxy such as Tor:
+.B irc_proxy
+under
+.B [global]
+for all servers, or
+.B proxy
+in a server entry ("none" for a direct connection).  DCC transfers are refused
+there.
+.B history
+in a server entry is the number of old messages to load per window (100; 0 for
+none).
 .PP
 Protocol settings in
 .BR [servers.extra] :

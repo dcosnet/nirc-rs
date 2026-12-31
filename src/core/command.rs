@@ -18,6 +18,12 @@ pub enum Command {
     // --- Existing (keep as-is) ---
     Connect { protocol: ProtocolType, server: String },
     Disconnect { protocol: Option<ProtocolType> },
+    /// `/search [-all] [text]`: look for text; without it, the next older match.
+    Search { all: bool, text: String },
+    /// Leave one IRC network.
+    DisconnectNetwork { name: String },
+    /// `/network [name]`: which IRC network commands in Status go to.
+    Network { name: Option<String> },
     Join { channel: String },
     Part { channel: Option<String> },
     Msg { target: String, body: String },
@@ -243,7 +249,7 @@ pub enum Command {
     /// tab context (protocol + source) so commands like /me, /join, /say
     /// route to the correct protocol.
     #[doc(hidden)]
-    SetTabContext { protocol: ProtocolType, source: String },
+    SetTabContext { protocol: ProtocolType, source: String, network: Option<String> },
 }
 
 pub fn parse_command(input: &str) -> Option<Command> {
@@ -262,7 +268,18 @@ pub fn parse_command(input: &str) -> Option<Command> {
             let server = args.get(1)?;
             Some(Command::Connect { protocol: ProtocolType::from_str(proto_str).ok()?, server: server.clone() })
         }
-        "disconnect" => Some(Command::Disconnect { protocol: args.first().and_then(|s| ProtocolType::from_str(s).ok()) }),
+        "disconnect" => Some(match args.first() {
+            None => Command::Disconnect { protocol: None },
+            Some(a) => match ProtocolType::from_str(a) {
+                Ok(p) => Command::Disconnect { protocol: Some(p) },
+                Err(_) => Command::DisconnectNetwork { name: a.clone() },
+            },
+        }),
+        "search" => {
+            let all = args.first().is_some_and(|a| a == "-all");
+            Some(Command::Search { all, text: args[usize::from(all)..].join(" ") })
+        }
+        "network" => Some(Command::Network { name: args.first().cloned() }),
         "newconn" => Some(Command::NewConn { label: args.first().cloned(), protocol: args.get(1).cloned() }),
         "server" => Some(Command::Server {
             server: args.first().cloned(),

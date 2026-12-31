@@ -71,6 +71,8 @@ struct AppContext {
     /// while the window with this id is shown.
     winlist_top: Option<(String, usize)>,
     highlight_nicks: HashSet<String>,
+    /// What `/search` looked for and the id of the message it found.
+    search: Option<(String, String)>,
     /// Quake-style console animation state.
     console_anim: ConsoleAnim,
     /// Console scroll offset (lines from the bottom of the ring buffer).
@@ -355,6 +357,7 @@ async fn main() -> anyhow::Result<()> {
         winlist_rows: Vec::new(),
         winlist_first: None,
         winlist_top: None,
+        search: None,
         highlight_nicks: { let mut s = HashSet::new(); s.insert(config.global.nickname.clone()); s },
         console_anim: ConsoleAnim::Hidden,
         console_scroll: 0,
@@ -418,6 +421,7 @@ async fn main() -> anyhow::Result<()> {
         if is_connection_history(&ctx.config, protocol, &source) { continue; }
         let idx = ctx.app.ensure_tab(protocol, &source, &source, false);
         if let Some(tab) = ctx.app.tab_at_mut(idx) {
+            tab.network = messages.iter().rev().find_map(|m| m.network.clone());
             tab.prepend_messages(messages);
         }
     }
@@ -474,6 +478,7 @@ async fn main() -> anyhow::Result<()> {
     // Spawn dispatcher with server entries (for TLS/SASL config lookup)
     let mut dispatcher = Dispatcher::new(dispatcher_cmd_rx, event_tx, config.global.nickname.clone());
     dispatcher.set_server_entries(config.servers.clone());
+    dispatcher.set_irc_proxy(&config.global.irc_proxy);
     dispatcher.set_dcc_events(dcc_tx);
     dispatcher.set_realname(&config.global.realname);
     ctx.show_join_quit = dispatcher.show_join_quit.clone();
@@ -533,6 +538,7 @@ async fn main() -> anyhow::Result<()> {
 
     // Track last-synced tab context to avoid spamming SetTabContext.
     let mut last_synced_tab = String::new();
+    let mut last_synced_network: Option<String> = None;
     let mut last_synced_tab_protocol = ProtocolType::Irc;
 
     info!("All subsystems initialized. Entering main loop.");
@@ -671,7 +677,8 @@ async fn main() -> anyhow::Result<()> {
                 };
                 let view = |scroll| ChatView::new(messages, &ctx.theme, &ctx.highlight_nicks, scroll)
                     .timestamps(ctx.config.appearance.show_timestamps)
-                    .colors(colors);
+                    .colors(colors)
+                    .found(ctx.search.as_ref().map(|(_, id)| id.as_str()));
                 // Stop at the oldest message.
                 if scroll > 0 { scroll = scroll.min(view(0).max_scroll(chat_area)); }
                 view(scroll).render(chat_area, buf);
@@ -835,18 +842,22 @@ async fn main() -> anyhow::Result<()> {
         // so /me, /join, /say, /part route to the correct protocol.
         // Only send when the tab actually changes.
         if let Some(tab) = ctx.app.tab_at(ctx.active_tab_idx) {
+            let network = ctx.app.current_network().map(str::to_owned);
             if tab.id != last_synced_tab
                 || tab.protocol != last_synced_tab_protocol
+                || network != last_synced_network
             {
                 // Extract source from tab.id ("Mtx:!room:org" → "!room:org").
                 // Status is no target: commands that need one do nothing.
                 let source = if tab.id == crate::core::app::STATUS_ID { String::new() } else {
-                    tab.id.split_once(':').map_or_else(|| tab.id.clone(), |(_, s)| s.to_owned())
+                    tab.target().to_owned()
                 };
                 let _ = dispatcher_cmd_tx.send(Command::SetTabContext {
                     protocol: tab.protocol,
                     source,
+                    network: network.clone(),
                 }).await;
+                last_synced_network = network;
                 last_synced_tab.clone_from(&tab.id);
                 last_synced_tab_protocol = tab.protocol;
             }
@@ -914,8 +925,10 @@ async fn main() -> anyhow::Result<()> {
                         let expanded = ctx.var_store.eval_full(&body);
                         let (tab_protocol, tab_id, nickname) = {
                             let tab = ctx.app.active_tab();
-                            (tab.protocol, tab.id.clone(), ctx.app.nickname.clone())
+                            (tab.protocol, tab.id.clone(), ctx.app.nick().to_owned())
                         };
+                        let tab_network = ctx.app.active_tab().network.clone();
+                        let send_to = format!("{}:{}", tab_protocol.tag(), ctx.app.active_tab().address());
                         // Extract just the target part from the tab id for the
                         // echo message source. Tab id is "PROTO:target" (e.g.
                         // "IRC:#sourcemage"); ChatMessage source must be just the
@@ -987,7 +1000,7 @@ async fn main() -> anyhow::Result<()> {
                                 if !reason.is_empty() {
                                     let warn = ChatMessage::notice(
                                         tab_protocol, tab_target, &reason,
-                                    );
+                                    ).on_network(tab_network.as_deref());
                                     ctx.app.route_message(warn);
                                 }
                                 debug!(
@@ -1009,16 +1022,16 @@ async fn main() -> anyhow::Result<()> {
                         // The original single-line fast path is preserved when
                         // `allowed_count == 1` (the overwhelmingly common case).
                         for line_body in lines_to_send.iter().take(allowed_count) {
-                            let echo = ChatMessage::text(tab_protocol, tab_target, &nickname, line_body, true);
+                            let echo = ChatMessage::text(tab_protocol, tab_target, &nickname, line_body, true).on_network(tab_network.as_deref());
                             ctx.app.route_message(echo.clone());
                             // The echo goes to the active tab, which the user is
                             // looking at — clear the unread bump so the winlist
                             // doesn't falsely show it as having new messages.
                             ctx.app.active_tab_mut().mark_read();
-                            logger.log(&echo, &ctx.irc_server_hint);
+                            logger.log(&echo, echo.network.as_deref().unwrap_or(&ctx.irc_server_hint));
                             plugin_manager.dispatch_hook(&HookEvent::MessageReceived(echo));
                             let _ = dispatcher_cmd_tx.send(Command::Msg {
-                                target: tab_id.clone(),
+                                target: send_to.clone(),
                                 body: line_body.clone(),
                             }).await;
                         }
@@ -1314,6 +1327,15 @@ async fn main() -> anyhow::Result<()> {
                                 continue;
                             }
 
+                            // From the server's history: no alerts, and nothing
+                            // a plugin should answer now.
+                            if msg.replay {
+                                let hint = msg.network.clone().unwrap_or_else(|| ctx.irc_server_hint.clone());
+                                let logged = ctx.app.logged(&msg);
+                                if ctx.app.route_replay(msg) { logger.log(&logged, &hint); }
+                                continue;
+                            }
+
                             let hook = plugin_manager.dispatch_hook(&HookEvent::MessageReceived(msg.clone()));
                             // A plugin's reply shows on Status; the message itself still goes through.
                             if let HookResult::Response(text) = &hook {
@@ -1331,13 +1353,11 @@ async fn main() -> anyhow::Result<()> {
                                         && msg.body.starts_with("You are now known as ")
                                     {
                                         if let Some(new_nick) = msg.body.strip_prefix("You are now known as ") {
-                                            ctx.app.nickname = new_nick.to_owned();
-                                            // Update highlight nicks so future mentions
-                                            // of the new nick are detected.
-                                            ctx.highlight_nicks.clear();
-                                            ctx.highlight_nicks.insert(new_nick.to_owned());
-                                            ctx.app.set_highlight_nicks(ctx.highlight_nicks.clone());
-                                            notify_engine.set_nick(new_nick);
+                                            match &msg.network {
+                                                Some(n) => ctx.app.set_network_nick(n, new_nick),
+                                                None => ctx.app.nickname = new_nick.to_owned(),
+                                            }
+                                            sync_nicks(&mut ctx, &mut notify_engine);
                                         }
                                     }
                                     // Track joined/parted IRC channels in
@@ -1346,30 +1366,25 @@ async fn main() -> anyhow::Result<()> {
                                     // JOIN/PART/KICK as "You joined #foo",
                                     // "You left #foo", "You were kicked from
                                     // #foo by X" — we parse the channel name
-                                    // out of the body and attribute it to the
-                                    // most recently connected IRC server (the
-                                    // common case is a single IRC server; for
-                                    // multi-server the channel still gets
-                                    // saved, just under the last-connected
-                                    // server, which is usually right since
-                                    // users don't typically join the same
-                                    // channel name on two servers).
+                                    // out of the body.
+                                    let hint = msg.network.clone().unwrap_or_else(|| ctx.irc_server_hint.clone());
                                     if msg.protocol == ProtocolType::Irc && msg.kind == MessageKind::Notice {
-                                        track_irc_channel_change(&mut ctx.session_state, &msg.body, &ctx.irc_server_hint);
+                                        track_irc_channel_change(&mut ctx.session_state, &msg.body, &hint);
                                     }
                                     // per-channel logging.
-                                    logger.log(&msg, &ctx.irc_server_hint);
+                                    logger.log(&ctx.app.logged(&msg), &hint);
                                     ctx.app.route_message(msg);
                                 }
                                 HookResult::Consume => { debug!("Message consumed by plugin"); }
                                 HookResult::Modified(modified) => {
                                     if let HookEvent::MessageReceived(m) = modified {
+                                        let hint = m.network.clone().unwrap_or_else(|| ctx.irc_server_hint.clone());
                                         // Apply the same channel tracking to
                                         // plugin-modified messages.
                                         if m.protocol == ProtocolType::Irc && m.kind == MessageKind::Notice {
-                                            track_irc_channel_change(&mut ctx.session_state, &m.body, &ctx.irc_server_hint);
+                                            track_irc_channel_change(&mut ctx.session_state, &m.body, &hint);
                                         }
-                                        logger.log(&m, &ctx.irc_server_hint);
+                                        logger.log(&ctx.app.logged(&m), &hint);
                                         ctx.app.route_message(m);
                                     }
                                 }
@@ -1436,6 +1451,10 @@ async fn main() -> anyhow::Result<()> {
                             }
                             plugin_manager.dispatch_hook(&HookEvent::ProtocolConnected { protocol, server: server.clone() });
                         }
+                        DispatcherEvent::NetworkDisconnected { ref name } => {
+                            ctx.session_state.remove(&(ProtocolType::Irc, name.clone()));
+                            ctx.app.remove_network(ProtocolType::Irc, name);
+                        }
                         DispatcherEvent::ProtocolDisconnected { protocol, ref reason } => {
                             ctx.connected_protocols.retain(|p| *p != protocol);
                             // Remove all session-state entries for this
@@ -1456,6 +1475,7 @@ async fn main() -> anyhow::Result<()> {
                                     .cloned()
                                     .collect();
                                 for key in keys_to_remove {
+                                    ctx.app.remove_network(protocol, &key.1);
                                     ctx.session_state.remove(&key);
                                 }
                             }
@@ -1467,13 +1487,8 @@ async fn main() -> anyhow::Result<()> {
                                     // /dm or /query: open a query window for the target.
                                     let tab = ctx.app.active_tab();
                                     let proto = tab.protocol;
-                                    ctx.app.ensure_tab(proto, &data, &data, false);
-                                    // Switch to the newly opened query tab.
-                                    if let Some(idx) = ctx.app.find_tab(proto, &data) {
-                                        ctx.prev_tab_idx = ctx.active_tab_idx;
-                                        ctx.app.switch_tab(idx);
-                                        ctx.active_tab_idx = idx;
-                                    }
+                                    let idx = ctx.app.open_window(proto, &data);
+                                    show_window(&mut ctx, idx);
                                 }
                                 _ => {
                                     // Generic local event: show as notice in Status.
@@ -1695,7 +1710,9 @@ async fn handle_user_command(
                 "\n",
                 "  Connection\n",
                 "    /connect <proto> <server>  Connect (TLS auto if port 6697)\n",
-                "    /disconnect [proto]        Disconnect\n",
+                "    /disconnect [proto|network] Disconnect\n",
+                "    /search [-all] [text]      Find text; again for the next older match\n",
+                "    /network [name]            IRC network that Status commands go to\n",
                 "    /server <server> [port]    Switch server\n",
                 "\n",
                 "  Channel\n",
@@ -1946,13 +1963,10 @@ async fn handle_user_command(
                 }
                 None => {
                     // No file path — open a query tab for the user and prompt.
-                    ctx.app.ensure_tab(*protocol, target, target, false);
-                    if let Some(idx) = ctx.app.find_tab(*protocol, target) {
-                        ctx.prev_tab_idx = ctx.active_tab_idx;
-                        ctx.app.switch_tab(idx);
-                        ctx.active_tab_idx = idx;
-                    }
-                    let msg = ChatMessage::notice(*protocol, target,
+                    let idx = ctx.app.open_window(*protocol, target);
+                    show_window(ctx, idx);
+                    let shown = ctx.app.active_tab().target().to_owned();
+                    let msg = ChatMessage::notice(*protocol, &shown,
                         "No file specified. Usage: /xfer <protocol> <user> <filepath>\n\
                          Example: /xfer irc alice ~/share/file.tar.gz");
                     ctx.app.route_message(msg);
@@ -1966,30 +1980,24 @@ async fn handle_user_command(
             ctx.app.route_message(ChatMessage::notice(ProtocolType::Irc, "Status", message));
         }
         Command::Open { name } => {
-            let tab = ctx.app.active_tab();
-            ctx.app.ensure_tab(tab.protocol, name, name, false);
+            let protocol = ctx.app.active_tab().protocol;
+            ctx.app.open_window(protocol, name);
         }
         Command::Dm { target, body } => {
             // Open/ensure the query tab and switch to it.
-            let tab = ctx.app.active_tab();
-            let proto = tab.protocol;
-            let title = target.clone();
-            ctx.app.ensure_tab(proto, target, &title, false);
-            if let Some(idx) = ctx.app.find_tab(proto, target) {
-                ctx.prev_tab_idx = ctx.active_tab_idx;
-                ctx.app.switch_tab(idx);
-                ctx.active_tab_idx = idx;
-            }
+            let proto = ctx.app.active_tab().protocol;
+            let idx = ctx.app.open_window(proto, target);
+            show_window(ctx, idx);
             // If there's a message body, echo it locally and send to dispatcher.
             if let Some(msg_body) = body {
-                let tab_target = target.as_str();
-                let nickname = ctx.app.nickname.clone();
-                let echo = ChatMessage::text(proto, tab_target, &nickname, msg_body, true);
+                let tab = ctx.app.active_tab();
+                let echo = ChatMessage::text(proto, tab.target(), ctx.app.nick(), msg_body, true).on_network(tab.network.as_deref());
+                let send_to = tab.address();
                 ctx.app.route_message(echo.clone());
                 ctx.app.active_tab_mut().mark_read();
-                logger.log(&echo, &ctx.irc_server_hint);
+                logger.log(&echo, echo.network.as_deref().unwrap_or(&ctx.irc_server_hint));
                 // Send to the protocol for actual delivery.
-                let _ = dispatcher_cmd_tx.send(Command::Msg { target: target.clone(), body: msg_body.to_string() }).await;
+                let _ = dispatcher_cmd_tx.send(Command::Msg { target: send_to, body: msg_body.to_string() }).await;
             }
         }
         Command::Close { target } => {
@@ -2004,20 +2012,82 @@ async fn handle_user_command(
                             // keep receiving messages. Channel/PM tabs are
                             // removed, and for channels we send PART.
                             let is_channel = tab.is_channel();
+                            let part_target = tab.address();
                             let removed = close_window(ctx, i);
                             // Only send PART for channel tabs that were
                             // actually removed (not hidden server tabs).
                             if removed && is_channel {
-                                let part_target = tab_name.strip_prefix("IRC:")
-                                    .or_else(|| tab_name.strip_prefix("Mtx:"))
-                                    .unwrap_or(tab_name);
-                                let _ = dispatcher_cmd_tx.send(Command::Part { channel: Some(part_target.to_owned()) }).await;
+                                let _ = dispatcher_cmd_tx.send(Command::Part { channel: Some(part_target) }).await;
                             }
                         }
                         break;
                     }
                 }
             }
+        }
+        Command::Search { all: true, text } if !text.is_empty() => {
+            const SHOWN: usize = 50;
+            let mut hits: Vec<(String, ChatMessage)> = Vec::new();
+            for i in 0..ctx.app.tab_count() {
+                let Some(tab) = ctx.app.tab_at(i).filter(|t| t.id != crate::core::app::STATUS_ID) else { continue };
+                hits.extend(tab.messages().iter().filter(|m| crate::core::app::contains_text(m, text))
+                    .map(|m| (tab.target().to_owned(), m.clone())));
+            }
+            hits.sort_by_key(|(_, m)| m.timestamp);
+            let mut out = format!("{} matches for \"{text}\"{}", hits.len(), if hits.len() > SHOWN { ", the latest 50:" } else { ":" });
+            for (window, m) in &hits[hits.len().saturating_sub(SHOWN)..] {
+                let when = m.timestamp.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M");
+                let body = crate::core::format::strip(&m.body).replace('\n', " ");
+                out.push_str(&format!("\n{when} {window} <{}> {body}", m.sender));
+            }
+            ctx.app.route_message(ChatMessage::notice(ProtocolType::Irc, "Status", &out));
+            let status = ctx.app.status_tab();
+            show_window(ctx, status);
+        }
+        Command::Search { text, .. } => {
+            let last = ctx.search.take();
+            let same = text.is_empty() || last.as_ref().is_some_and(|(t, _)| t == text);
+            let text = if text.is_empty() { last.as_ref().map(|(t, _)| t.clone()).unwrap_or_default() } else { text.clone() };
+            let tab = ctx.app.active_tab();
+            let (tab_protocol, tab_target, tab_network) = (tab.protocol, tab.target().to_owned(), tab.network.clone());
+            // Nothing found further up: start again at the bottom.
+            let before = last.as_ref().filter(|(_, id)| same && tab.messages().iter().any(|m| m.id == *id)).map(|(_, id)| id.as_str());
+            let hit = if text.is_empty() { None } else { tab.find_text(&text, before) };
+            let answer = match hit {
+                Some(i) => {
+                    let id = tab.messages()[i].id.clone();
+                    // Leave a few later messages below it.
+                    let scroll = (tab.messages().len() - 1 - i).saturating_sub(3);
+                    ctx.app.active_tab_mut().scroll = scroll;
+                    ctx.search = Some((text, id));
+                    None
+                }
+                None if text.is_empty() => Some("Usage: /search [-all] <text>; then /search for the next older match".to_owned()),
+                None if before.is_some() => Some(format!("No older match for \"{text}\" in this window")),
+                None => Some(format!("\"{text}\" is not in this window (/search -all looks in every window)")),
+            };
+            if let Some(a) = answer {
+                let msg = ChatMessage::notice(tab_protocol, &tab_target, &a).on_network(tab_network.as_deref());
+                ctx.app.route_message(msg);
+                // The next search starts at the newest message again.
+                ctx.app.active_tab_mut().scroll = 0;
+            }
+        }
+        Command::Network { name } => {
+            let text = match name {
+                Some(n) if ctx.app.use_network(n) => format!("Commands typed here now go to {}.", ctx.app.current_network().unwrap_or(n)),
+                Some(n) => format!("Not connected to {n}. See /network for the list."),
+                None => {
+                    let mut t = String::from("IRC networks:");
+                    let status = ctx.app.status_network().map(str::to_owned);
+                    for (_, n) in ctx.app.networks().iter().filter(|(p, _)| *p == ProtocolType::Irc) {
+                        let mark = if status.as_ref() == Some(n) { "  (commands typed in Status go here)" } else { "" };
+                        t.push_str(&format!("\n  {n}{mark}"));
+                    }
+                    t
+                }
+            };
+            ctx.app.route_message(ChatMessage::notice(ProtocolType::Irc, "Status", &text));
         }
         Command::Jump { target } => {
             if let Some(name) = target {
@@ -2355,12 +2425,10 @@ async fn handle_user_command(
                         if count > 1 {
                             // Server tabs are hidden, not removed.
                             let is_channel = tab.is_channel();
+                            let part_target = tab.address();
                             let removed = close_window(ctx, i);
                             if removed && is_channel {
-                                let part_target = tab_name.strip_prefix("IRC:")
-                                    .or_else(|| tab_name.strip_prefix("Mtx:"))
-                                    .unwrap_or(&tab_name);
-                                let _ = dispatcher_cmd_tx.send(Command::Part { channel: Some(part_target.to_owned()) }).await;
+                                let _ = dispatcher_cmd_tx.send(Command::Part { channel: Some(part_target) }).await;
                             }
                         }
                         break;
@@ -2604,16 +2672,16 @@ async fn handle_user_command(
         Command::Me { body } => {
             let (tab_protocol, tab_id, nickname) = {
                 let tab = ctx.app.active_tab();
-                (tab.protocol, tab.id.clone(), ctx.app.nickname.clone())
+                (tab.protocol, tab.id.clone(), ctx.app.nick().to_owned())
             };
             let tab_target = tab_id.split_once(':').map(|(_, t)| t).unwrap_or(&tab_id);
             // Release scroll lock + bump activity, same as SendMessage path.
             ctx.app.active_tab_mut().scroll = 0;
             ctx.app.active_tab_mut().note_user_activity();
-            let echo = ChatMessage::action(tab_protocol, tab_target, &nickname, body, true);
+            let echo = ChatMessage::action(tab_protocol, tab_target, &nickname, body, true).on_network(ctx.app.active_tab().network.as_deref());
             ctx.app.route_message(echo.clone());
             ctx.app.active_tab_mut().mark_read();
-            logger.log(&echo, &ctx.irc_server_hint);
+            logger.log(&echo, echo.network.as_deref().unwrap_or(&ctx.irc_server_hint));
             // Forward to dispatcher for the actual protocol send.
             let _ = dispatcher_cmd_tx.send(cmd.clone()).await;
             plugin_manager.dispatch_hook(&HookEvent::PostCommand("me"));
@@ -2622,12 +2690,12 @@ async fn handle_user_command(
         // echo our own NOTICEs, so we mirror locally to guarantee the user
         // sees their own notice text appear in the target tab.
         Command::Notice { target, message } => {
-            let nickname = ctx.app.nickname.clone();
+            let nickname = ctx.app.nick().to_owned();
             let tab_protocol = ctx.app.active_tab().protocol;
             // NOTICE target may be a channel or a nick. Route the echo to
             // the tab matching the target (creating it if needed) so the
             // user sees their notice in the right context.
-            let echo = ChatMessage::notice(tab_protocol, target, &format!("-{nickname}- {message}"));
+            let echo = ChatMessage::notice(tab_protocol, target, &format!("-{nickname}- {message}")).on_network(ctx.app.current_network());
             // We can't easily set sender on ChatMessage::notice (it's empty),
             // so the body carries the sender prefix inline — which matches the
             // TUI's `-Nick- body` rendering for user notices anyway.
@@ -2638,7 +2706,7 @@ async fn handle_user_command(
         _ => {
             let cmd_name = match cmd {
                 Command::Connect { .. } => "connect",
-                Command::Disconnect { .. } => "disconnect",
+                Command::Disconnect { .. } | Command::DisconnectNetwork { .. } => "disconnect",
                 Command::Join { .. } => "join",
                 Command::Part { .. } => "part",
                 Command::Msg { .. } => "msg",
@@ -2732,6 +2800,14 @@ fn shellexpand_path(path: &str) -> String {
         }
     }
     path.to_owned()
+}
+
+/// Highlight every nickname in use, whichever network it is on.
+fn sync_nicks(ctx: &mut AppContext, notify: &mut NotifyEngine) {
+    ctx.highlight_nicks = ctx.app.nicks();
+    ctx.app.set_highlight_nicks(ctx.highlight_nicks.clone());
+    let nick = ctx.app.nickname.clone();
+    notify.set_nicks(&nick, ctx.highlight_nicks.iter());
 }
 
 /// Show window `idx`, following new messages.
@@ -2932,7 +3008,7 @@ fn sync_config_from_session(
                 auto_join: Vec::new(),
                 tls: state.tls,
                 auto_reconnect: true,
-                extra: state.extra.clone(),
+                proxy: None, history: None, extra: state.extra.clone(),
             });
             let last = config.servers.len() - 1;
             &mut config.servers[last]
@@ -2999,7 +3075,7 @@ mod tests {
                 address: "irc.libera.chat:6697".into(),
                 nickname: None, password: None,
                 auto_join: vec!["#old".into()],
-                tls: true, auto_reconnect: true, extra: Default::default(),
+                tls: true, auto_reconnect: true, proxy: None, history: None, extra: Default::default(),
             }],
             ..NaimConfig::default()
         };
@@ -3080,7 +3156,7 @@ mod tests {
                 nickname: None, password: None,
                 auto_join: vec![],
                 tls: true, auto_reconnect: true,
-                extra: extra.clone(),
+                proxy: None, history: None, extra: extra.clone(),
             }],
             ..NaimConfig::default()
         };

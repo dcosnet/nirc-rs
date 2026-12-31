@@ -191,6 +191,14 @@ impl NotifyEngine {
         self.highlight_words.iter().any(|w| crate::core::format::mentions(&msg.body, w))
     }
 
+    /// Highlight these nicknames, one or more per network, and no earlier ones.
+    pub fn set_nicks<'a>(&mut self, own: &str, all: impl Iterator<Item = &'a String>) {
+        self.own_nick = own.to_lowercase();
+        self.highlight_words = self.config.extra_highlight_words.iter().cloned().collect();
+        self.highlight_words.insert(self.own_nick.clone());
+        self.highlight_words.extend(all.map(|n| n.to_lowercase()));
+    }
+
     /// Follow a nickname change: highlights match the new nick, not the old
     /// one (unless the old one is also a configured highlight word).
     pub fn set_nick(&mut self, nick: &str) {
@@ -208,7 +216,7 @@ mod tests {
     use crate::core::protocol::ProtocolType;
 
     fn make_msg(kind: MessageKind, sender: &str, body: &str) -> ChatMessage {
-        ChatMessage { id: "test".into(), protocol: ProtocolType::Irc, kind, source: "#test".into(), sender: sender.into(), body: body.into(), timestamp: chrono::Utc::now(), is_own: false, remote_ts: false }
+        ChatMessage { id: "test".into(), protocol: ProtocolType::Irc, kind, source: "#test".into(), sender: sender.into(), body: body.into(), timestamp: chrono::Utc::now(), is_own: false, remote_ts: false , network: None, replay: false}
     }
 
     #[test]
@@ -245,7 +253,7 @@ mod tests {
     fn pm_always_notifies() {
         let (tx, mut rx) = mpsc::channel(8);
         let mut engine = NotifyEngine::new("testuser", NotifyConfig::default(), tx);
-        let msg = ChatMessage { id: "t".into(), protocol: ProtocolType::Irc, kind: MessageKind::Private, source: "bob".into(), sender: "bob".into(), body: "secret".into(), timestamp: chrono::Utc::now(), is_own: false, remote_ts: false };
+        let msg = ChatMessage { id: "t".into(), protocol: ProtocolType::Irc, kind: MessageKind::Private, source: "bob".into(), sender: "bob".into(), body: "secret".into(), timestamp: chrono::Utc::now(), is_own: false, remote_ts: false , network: None, replay: false};
         assert!(engine.on_message(&msg));
         let notif = rx.blocking_recv().unwrap();
         assert!(notif.title.contains("PM"));

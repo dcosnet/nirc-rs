@@ -389,7 +389,7 @@ impl Directory {
             body,
             timestamp: remote.unwrap_or_else(chrono::Utc::now),
             is_own: own,
-            remote_ts: from_history && remote.is_some(),
+            remote_ts: from_history && remote.is_some(), network: None, replay: false,
         })
     }
 }

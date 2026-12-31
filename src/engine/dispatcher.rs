@@ -45,6 +45,8 @@ pub enum DispatcherEvent {
     Message(ChatMessage),
     ProtocolConnected { protocol: ProtocolType, server: String },
     ProtocolDisconnected { protocol: ProtocolType, reason: String },
+    /// One of several IRC networks was left.
+    NetworkDisconnected { name: String },
     /// Emitted for local/UI-only events that need to bubble up to the UI layer.
     LocalEvent { name: String, data: String },
 }
@@ -69,13 +71,17 @@ pub struct Dispatcher {
     /// Configured server entries (for /connect to look up TLS/SASL/etc.).
     /// populated from `NaimConfig.servers` at construction time.
     pub server_entries: Vec<ServerEntry>,
+    /// SOCKS5 proxy for IRC servers that do not name their own.
+    irc_proxy: String,
     /// Shared flag: when false, IRC JOIN/PART/QUIT/KICK notices are suppressed.
     /// Toggled by Ctrl-V in the UI.
     pub show_join_quit: Arc<AtomicBool>,
     /// Real name sent to IRC servers (`[global] realname`).
     realname: Option<String>,
-    /// The IRC network connected last; commands go there.
-    irc_network: Option<String>,
+    /// The IRC connections by network, the latest last.
+    irc: Vec<(String, mpsc::Sender<ProtocolCommand>)>,
+    /// The IRC network of the current window.
+    current_tab_network: Option<String>,
     /// Where IRC connections report DCC transfers (the UI's transfer list).
     dcc_tx: Option<mpsc::UnboundedSender<crate::protocols::DccEvent>>,
     /// Folder for ADC downloads (`[transfers] download_dir`).
@@ -98,11 +104,13 @@ impl Dispatcher {
             matrix_tokens: HashMap::new(),
             discord_tokens: HashMap::new(),
             server_entries: Vec::new(),
+            irc_proxy: String::new(),
             show_join_quit: Arc::new(AtomicBool::new(true)),
             dcc_tx: None,
             download_dir: crate::config::TransferConfig::default().download_path(),
             realname: None,
-            irc_network: None,
+            irc: Vec::new(),
+            current_tab_network: None,
         }
     }
 
@@ -133,6 +141,10 @@ impl Dispatcher {
         let msg = ChatMessage::error(protocol, &self.current_channel(), text);
         let _ = self.event_tx.send(DispatcherEvent::Message(msg)).await;
     }
+    /// SOCKS5 proxy for IRC (`irc_proxy` in the config; empty for none).
+    pub fn set_irc_proxy(&mut self, proxy: &str) {
+        self.irc_proxy = proxy.to_owned();
+    }
     /// Folder ADC downloads are saved to.
     pub fn set_download_dir(&mut self, dir: std::path::PathBuf) {
         self.download_dir = dir;
@@ -141,8 +153,53 @@ impl Dispatcher {
 
     /// Dispatch an IRC-specific command. Guard: silently skip if IRC is not connected.
     /// Thin wrapper over `send_to_protocol` to keep the ~20 IRC command arms concise.
-    async fn send_irc(&self, cmd: IrcCommand) {
-        self.send_to_protocol(ProtocolType::Irc, move |_| ProtocolCommand::Irc(cmd)).await;
+    async fn send_irc(&self, mut cmd: IrcCommand) {
+        let named = self.take_network(&mut cmd);
+        let network = named.as_ref().or(self.current_tab_network.as_ref());
+        let link = match network {
+            Some(n) => self.irc.iter().rfind(|(name, _)| name == n),
+            None => self.irc.last(),
+        };
+        let sent = match link {
+            Some((_, tx)) => tx.send(ProtocolCommand::Irc(cmd)).await.is_ok(),
+            None => false,
+        };
+        if !sent {
+            // Never to another network than the one meant.
+            let what = network.map_or("IRC", String::as_str);
+            self.report_error(ProtocolType::Irc, &format!("Not sent: {what} is not connected (see /connect)")).await;
+        }
+    }
+
+    /// "#rust@oftc" names a channel and its network. Take the network off the
+    /// targets of `cmd` and return it.
+    fn take_network(&self, cmd: &mut IrcCommand) -> Option<String> {
+        use IrcCommand as C;
+        let names = || self.irc.iter().map(|(n, _)| n).chain(self.server_entries.iter()
+            .filter(|e| e.protocol == ProtocolType::Irc).map(|e| &e.name));
+        let mut found = None;
+        let mut strip = |target: &mut String| {
+            // "/join #a@oftc key"
+            let (first, rest) = target.split_once(' ').map_or((target.as_str(), None), |(a, b)| (a, Some(b)));
+            let hit = names().find_map(|n| {
+                let bare = first.strip_suffix(n.as_str())?.strip_suffix('@')?;
+                (!bare.is_empty()).then(|| (bare.to_owned(), n.clone()))
+            });
+            if let Some((bare, network)) = hit {
+                *target = rest.map_or(bare.clone(), |r| format!("{bare} {r}"));
+                found = Some(network);
+            }
+        };
+        match cmd {
+            C::Join(t) | C::Msg { target: t, .. } | C::Me { target: t, .. } | C::Mode { target: t, .. }
+            | C::Whois { target: t } | C::Ctcp { target: t, .. } | C::Notice { target: t, .. }
+            | C::Op { channel: t, .. } | C::Deop { channel: t, .. } | C::Kick { channel: t, .. }
+            | C::Invite { channel: t, .. } | C::DccSend { nick: t, .. } => strip(t),
+            C::Part(Some(t)) | C::Names(Some(t)) | C::Who { target: Some(t) } | C::List { channel: Some(t) }
+            | C::Topic { channel: Some(t), .. } => strip(t),
+            _ => {}
+        }
+        found
     }
 
     /// Helper: get the current channel for commands that need a channel context.
@@ -166,19 +223,23 @@ impl Dispatcher {
         }
     }
 
-    async fn connect_irc(&mut self, server: &str) -> anyhow::Result<()> {
-        if let Some(old) = self.protocol_channels.get(&ProtocolType::Irc).filter(|t| !t.is_closed()).cloned() {
-            if self.irc_network.as_deref() == Some(server) {
-                // Connecting again replaces the connection.
-                let _ = old.send(Self::quit_for(ProtocolType::Irc)).await;
-                self.handles.retain(|h| !h.cmd_tx.same_channel(&old));
+    /// Quit one IRC network, or all of them. Returns the names of those left.
+    async fn leave_irc(&mut self, network: Option<&str>) -> Vec<String> {
+        let mut left = Vec::new();
+        for (name, tx) in std::mem::take(&mut self.irc) {
+            if network.is_none_or(|n| n.eq_ignore_ascii_case(&name)) {
+                let _ = tx.send(Self::quit_for(ProtocolType::Irc)).await;
+                left.push(name);
             } else {
-                let first = self.irc_network.clone().unwrap_or_default();
-                let _ = self.event_tx.send(DispatcherEvent::Message(ChatMessage::notice(ProtocolType::Irc, "Status", &format!(
-                    "Two IRC networks at once: messages and commands now go to {server}. {first} stays connected, but you can only read there.")))).await;
+                self.irc.push((name, tx));
             }
         }
-        self.irc_network = Some(server.to_owned());
+        left
+    }
+
+    async fn connect_irc(&mut self, server: &str) -> anyhow::Result<()> {
+        // Connecting again replaces the connection.
+        self.leave_irc(Some(server)).await;
         let (proto_tx, mut proto_rx) = mpsc::channel::<ProtocolCommand>(64);
         let (irc_cmd_tx, irc_cmd_rx) = mpsc::channel::<IrcCommand>(64);
         // Demux: ProtocolCommand -> IrcCommand. Break when the protocol
@@ -201,6 +262,15 @@ impl Dispatcher {
         let entry = self.server_entries.iter().find(|e| e.name == server || e.address == server).cloned();
         let nickname = entry.as_ref().and_then(|e| e.nickname.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| self.nickname.clone());
         let username = entry.as_ref().and_then(|e| e.extra.get("username")).cloned();
+        // In [servers.extra] too, where a server's other IRC options are.
+        let option = |key: &str| entry.as_ref().and_then(|e| e.extra.get(key)).cloned();
+        let own_proxy = entry.as_ref().and_then(|e| e.proxy.clone()).or_else(|| option("proxy"));
+        // A mistake here must not end in a connection without the proxy.
+        let proxy = match own_proxy.unwrap_or_else(|| self.irc_proxy.clone()).as_str() {
+            "" | "none" => None,
+            p => Some(p.parse::<crate::protocols::socks::Proxy>()?),
+        };
+        let history = entry.as_ref().and_then(|e| e.history).or_else(|| option("history")?.parse().ok()).unwrap_or(100);
         let dcc_ip = entry.as_ref().and_then(|e| e.extra.get("dcc_ip")).and_then(|s| s.parse().ok());
         let (host, port, use_tls, password, channels, client_cert, client_key,
              sasl_mechanism, sasl_username, sasl_password, sasl_client_cert, auto_reconnect) = if let Some(e) = entry {
@@ -224,21 +294,31 @@ impl Dispatcher {
             let use_tls = p == 6697;
             (h, p, use_tls, None, Vec::new(), None, None, None, None, None, None, true)
         };
+        // Everything from this connection carries the network's name.
+        let (net_tx, mut net_rx) = mpsc::channel::<ChatMessage>(64);
+        let (all, name) = (self.msg_tx.clone(), server.to_owned());
+        tokio::spawn(async move {
+            while let Some(m) = net_rx.recv().await {
+                if all.send(m.on_network(Some(&name))).await.is_err() { break; }
+            }
+        });
         let config = IrcConfig {
             server: host, network_name, port, nickname, ui_nick: self.nickname.clone(),
             username, realname: self.realname.clone(), password,
             use_tls, channels,
-            tx: self.msg_tx.clone(),
+            tx: net_tx.clone(),
             client_cert, client_key,
             sasl_mechanism, sasl_username, sasl_password,
             sasl_client_cert,
             auto_reconnect,
             transfer_tx: self.dcc_tx.clone(),
             dcc_ip,
+            proxy,
+            history,
             show_join_quit: self.show_join_quit.clone(),
         };
         let server_owned = server.to_owned();
-        let tx = self.msg_tx.clone();
+        let tx = net_tx;
         tokio::spawn(async move {
             let last = match irc::run_irc(config, irc_cmd_rx).await {
                 Ok(()) => { info!(%server_owned, "IRC closed"); ChatMessage::notice(ProtocolType::Irc, &server_owned, "Connection closed") }
@@ -246,8 +326,7 @@ impl Dispatcher {
             };
             let _ = tx.send(last).await;
         });
-        self.protocol_channels.insert(ProtocolType::Irc, proto_tx.clone());
-        self.handles.push(ProtocolHandle { protocol: ProtocolType::Irc, cmd_tx: proto_tx });
+        self.irc.push((server.to_owned(), proto_tx));
         let _ = self.event_tx.send(DispatcherEvent::ProtocolConnected { protocol: ProtocolType::Irc, server: server.to_owned() }).await;
         Ok(())
     }
@@ -549,14 +628,17 @@ impl Dispatcher {
                 }
             }
             Command::Disconnect { protocol } => {
-                if let Some(proto) = protocol {
+                let mut protocols: Vec<ProtocolType> = match protocol {
+                    Some(p) => vec![p],
+                    None => self.handles.iter().map(|h| h.protocol).chain(self.irc.first().map(|_| ProtocolType::Irc)).collect(),
+                };
+                protocols.dedup();
+                for proto in protocols {
+                    if proto == ProtocolType::Irc { self.leave_irc(None).await; }
                     for h in self.handles.iter().filter(|h| h.protocol == proto) {
                         let _ = h.cmd_tx.send(Self::quit_for(proto)).await;
                     }
-                    // Clean up state so the dispatcher doesn't keep routing
-                    // to a dead handle. Without this, the demux task + the
-                    // protocol backend task leak forever, and every subsequent
-                    // command to this protocol is silently swallowed.
+                    // Later commands must not go to a connection that is gone.
                     self.handles.retain(|h| h.protocol != proto);
                     self.protocol_channels.remove(&proto);
                     let _ = self.event_tx.send(DispatcherEvent::ProtocolDisconnected {
@@ -565,6 +647,22 @@ impl Dispatcher {
                     }).await;
                 }
             }
+            Command::DisconnectNetwork { name } => {
+                let left = self.leave_irc(Some(&name)).await;
+                if left.is_empty() {
+                    self.report_error(ProtocolType::Irc, &format!("Not connected to {name}")).await;
+                }
+                for name in left {
+                    let _ = self.event_tx.send(DispatcherEvent::NetworkDisconnected { name }).await;
+                }
+                if self.irc.is_empty() && !self.handles.iter().any(|h| h.protocol == ProtocolType::Irc) {
+                    let _ = self.event_tx.send(DispatcherEvent::ProtocolDisconnected {
+                        protocol: ProtocolType::Irc, reason: "Disconnected by user".to_owned(),
+                    }).await;
+                }
+            }
+            // Done in the UI.
+            Command::Network { .. } | Command::Search { .. } => {}
             Command::Join { channel } => {
                 // Step-down dispatch: Matrix room aliases start with '!' or '#',
                 // and only when the current tab is Matrix. Everything else routes
@@ -583,9 +681,7 @@ impl Dispatcher {
                         ).await;
                     }
                 } else {
-                    self.send_to_protocol(ProtocolType::Irc, move |_|
-                        ProtocolCommand::Irc(IrcCommand::Join(channel))
-                    ).await;
+                    self.send_irc(IrcCommand::Join(channel)).await;
                 }
             }
             Command::Part { channel } => {
@@ -607,9 +703,7 @@ impl Dispatcher {
                         }
                     }
                 } else {
-                    self.send_to_protocol(ProtocolType::Irc, move |_|
-                        ProtocolCommand::Irc(IrcCommand::Part(channel))
-                    ).await;
+                    self.send_irc(IrcCommand::Part(channel.or_else(|| Some(self.current_channel()).filter(|c| c.starts_with('#'))))).await;
                 }
             }
             Command::Msg { target, body } => {
@@ -687,6 +781,7 @@ impl Dispatcher {
                 // Broadcast quit to all connected protocol handles.
                 // Step-down: resolve quit command per protocol via match, not enum index.
                 let quit_reason = reason.unwrap_or_else(|| "User quit".to_owned());
+                self.leave_irc(None).await;
                 for handle in &self.handles {
                     let _ = handle.cmd_tx.send(Self::quit_for(handle.protocol)).await;
                 }
@@ -711,9 +806,7 @@ impl Dispatcher {
                 // then emit a local close event regardless. The PART is best-effort.
                 let close_target = target.as_deref().unwrap_or_else(|| self.current_tab_source.as_deref().unwrap_or(""));
                 if close_target.starts_with('#') {
-                    self.send_to_protocol(ProtocolType::Irc, move |_|
-                        ProtocolCommand::Irc(IrcCommand::Part(Some(close_target.to_owned())))
-                    ).await;
+                    self.send_irc(IrcCommand::Part(Some(close_target.to_owned()))).await;
                 }
                 let _ = self.event_tx.send(DispatcherEvent::LocalEvent { name: "close".to_owned(), data: close_target.to_owned() }).await;
             }
@@ -744,7 +837,7 @@ impl Dispatcher {
 
             // IRC user operations
             Command::Nick { new_nick } => {
-                self.nickname = new_nick.clone();
+                if self.irc.is_empty() { self.nickname.clone_from(&new_nick); }
                 self.send_irc(IrcCommand::Nick { new_nick }).await;
             }
             Command::Away { message } => { self.send_irc(IrcCommand::Away { message }).await; }
@@ -861,8 +954,8 @@ impl Dispatcher {
             }
             Command::AcceptFile { transfer_id, save_path } => {
                 // Only the connection holding the offer acts on it.
-                for h in self.handles.iter().filter(|h| h.protocol == ProtocolType::Irc) {
-                    let _ = h.cmd_tx.send(ProtocolCommand::Irc(IrcCommand::DccAccept {
+                for (_, tx) in &self.irc {
+                    let _ = tx.send(ProtocolCommand::Irc(IrcCommand::DccAccept {
                         offer_id: transfer_id.clone(), save_dir: save_path.clone(),
                     })).await;
                 }
@@ -876,7 +969,8 @@ impl Dispatcher {
             | Command::PluginEnable { .. } | Command::PluginDisable { .. } => {}
 
             // Update dispatcher's tab context for correct protocol routing.
-            Command::SetTabContext { protocol, source } => {
+            Command::SetTabContext { protocol, source, network } => {
+                self.current_tab_network = network;
                 self.current_tab_protocol = Some(protocol);
                 self.current_tab_source = Some(source);
             }
@@ -1113,6 +1207,12 @@ impl Dispatcher {
     where
         F: FnOnce(ProtocolType) -> ProtocolCommand,
     {
+        if proto == ProtocolType::Irc {
+            // The only variant in a build with IRC alone.
+            #[allow(irrefutable_let_patterns)]
+            if let ProtocolCommand::Irc(cmd) = build_cmd(proto) { self.send_irc(cmd).await; }
+            return;
+        }
         let sent = match self.protocol_channels.get(&proto) {
             Some(tx) => tx.send(build_cmd(proto)).await.is_ok(),
             None => false,

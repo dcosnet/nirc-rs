@@ -45,8 +45,6 @@ use ratatui::widgets::Widget;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use std::collections::HashSet;
 
-const MAX_VISIBLE: usize = 500;
-
 // ─── ChatView widget ────────────────────────────────────────────────────────
 
 /// Chat area renderer.
@@ -61,6 +59,8 @@ pub struct ChatView<'a> {
     /// Draw the `[HH:MM:SS]` column (`appearance.show_timestamps`).
     timestamps: bool,
     colors: ColorMode,
+    /// The message `/search` found; its time is shown inverted.
+    found: Option<&'a str>,
 }
 
 impl<'a> ChatView<'a> {
@@ -82,15 +82,9 @@ impl<'a> ChatView<'a> {
         highlight_nicks: &HashSet<String>,
         scroll_offset: usize,
     ) -> Self {
-        // Tail-truncate to MAX_VISIBLE by slicing — no clone. The slice
-        // borrows from the caller's buffer for the lifetime of the widget.
-        let visible = if messages.len() > MAX_VISIBLE {
-            &messages[messages.len() - MAX_VISIBLE..]
-        } else {
-            messages
-        };
         Self {
-            messages: visible,
+            messages,
+            found: None,
             palette: palette.clone(),
             highlight_nicks: highlight_nicks.clone(),
             scroll_offset,
@@ -108,6 +102,12 @@ impl<'a> ChatView<'a> {
     /// What the terminal can show.
     pub fn colors(mut self, mode: ColorMode) -> Self {
         self.colors = mode;
+        self
+    }
+
+    /// Mark the message with this id.
+    pub fn found(mut self, id: Option<&'a str>) -> Self {
+        self.found = id;
         self
     }
 
@@ -312,7 +312,8 @@ impl Widget for ChatView<'_> {
                     buf.set_style(Rect::new(x, bottom, max_x - x, 1), style);
                 }
                 if k == 0 {
-                    let (ts, ts_style) = self.stamp(msg);
+                    let (ts, mut ts_style) = self.stamp(msg);
+                    if self.found == Some(msg.id.as_str()) { ts_style = ts_style.add_modifier(ratatui::style::Modifier::REVERSED); }
                     buf.set_stringn(area.x, bottom, &ts, indent as usize, ts_style);
                     for (text, st) in &head {
                         x = buf.set_stringn(x, bottom, text, (max_x - x) as usize, *st).0;

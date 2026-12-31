@@ -891,7 +891,7 @@ async fn handle_adc_message(
                     body: adc_unescape(text),
                     timestamp: chrono::Utc::now(),
                     is_own: false,
-                    remote_ts: false,
+                    remote_ts: false, network: None, replay: false,
                 }).await;
             }
         }

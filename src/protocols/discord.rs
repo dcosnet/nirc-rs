@@ -482,7 +482,7 @@ async fn handle_dispatch(
                 body: content,
                 timestamp: chrono::Utc::now(),
                 is_own,
-                remote_ts: true,
+                remote_ts: true, network: None, replay: false,
             };
             let _ = tx.send(chat_msg).await;
         }

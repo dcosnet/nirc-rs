@@ -302,7 +302,7 @@ mod tests {
                 .unwrap()
                 .to_utc(),
             is_own: false,
-            remote_ts: false,
+            remote_ts: false, network: None, replay: false,
         }
     }
 

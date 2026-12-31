@@ -174,7 +174,7 @@ impl Directory {
             body: content.to_owned(),
             timestamp: chrono::Utc::now(),
             is_own: false,
-            remote_ts: false,
+            remote_ts: false, network: None, replay: false,
         })
     }
 }
