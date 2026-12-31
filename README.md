@@ -9,7 +9,7 @@ terminal window, laid out the way naim was: a chat area, a one-line status
 bar on top, a one-line input bar below, and a window list on the right. No
 browser engine, no JavaScript runtime.
 
-**Version:** 0.15.0
+**Version:** 0.16.0
 **License:** GPL-3.0-or-later
 **Author:** Jeremy Anderson — dcos.net
 **Repository:** https://github.com/dcosnet/nirc-rs
@@ -108,8 +108,16 @@ The palette follows naim's colour slots. Built-in themes: `default`,
 Messages show IRC formatting (mIRC colours 0-98, hex colours, bold, italic,
 underline, strikethrough, reverse) and ANSI colour sequences. ANSI art in
 UTF-8 or code page 437 keeps its spacing; give it a window at least as wide
-as the drawing. Extended colours need a terminal with 256 colours
-(`echo $TERM` should end in `-256color`). Logs are written without codes.
+as the drawing. Logs are written without codes.
+
+All 9,801 pairs of text and background colour work. Where the terminal takes
+24-bit colour, the extended colours (16-98) and hex colours are shown exactly
+as drawn; elsewhere as the nearest of 256. nirc-rs finds out by itself, but
+ssh does not pass that on for every terminal: if art looks slightly off, type
+`/set colors 24bit`. The basic colours 0-15 follow your terminal's theme in
+ordinary text. In drawings they are shown as mIRC does, so that they blend
+with the extended ones; `/set mirc_colors on` does so everywhere, `off`
+nowhere. To keep either setting, put it in the config file.
 
 ---
 
@@ -368,6 +376,8 @@ theme = "default"               # default | solarized | gruvbox | dracula
 show_timestamps = true
 max_scrollback = 5000
 mouse = true                    # false leaves the mouse to the terminal
+colors = "auto"                 # auto | 24bit | 256
+mirc_colors = "auto"            # colours 0-15 as in mIRC: auto (in art) | on | off
 
 [appearance.custom_colors]
 # accent = "#FF79C6"

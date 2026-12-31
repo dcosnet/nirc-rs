@@ -547,6 +547,7 @@ async fn main() -> anyhow::Result<()> {
     let mut notification_flash: Option<std::time::Instant> = None;
     let mut last_tick = std::time::Instant::now();
     let mut last_work = std::time::Instant::now();
+    let host_exact_colors = tui::host::Host::detect().exact_colors();
 
     loop {
         // Compute dt for console animation.
@@ -653,8 +654,21 @@ async fn main() -> anyhow::Result<()> {
             if let Some(tab) = ctx.app.tab_at(ctx.active_tab_idx) {
                 let mut scroll = tab.scroll;
                 let messages = tab.visible_messages(ctx.config.appearance.max_scrollback);
+                let colors = core::format::ColorMode {
+                    exact: match ctx.config.appearance.colors.as_str() {
+                        "24bit" => true,
+                        "256" => false,
+                        _ => host_exact_colors,
+                    },
+                    mirc: match ctx.config.appearance.mirc_colors.as_str() {
+                        "on" => Some(true),
+                        "off" => Some(false),
+                        _ => None,
+                    },
+                };
                 let view = |scroll| ChatView::new(messages, &ctx.theme, &ctx.highlight_nicks, scroll)
-                    .timestamps(ctx.config.appearance.show_timestamps);
+                    .timestamps(ctx.config.appearance.show_timestamps)
+                    .colors(colors);
                 // Stop at the oldest message.
                 if scroll > 0 { scroll = scroll.min(view(0).max_scroll(chat_area)); }
                 view(scroll).render(chat_area, buf);
@@ -1759,6 +1773,7 @@ async fn handle_user_command(
                 "      Up/Down=command history, Tab=complete/next window.\n",
                 "\n",
                 "Colours: IRC and ANSI colour codes are shown on every protocol.\n",
+                "      /set colors 24bit|256|auto; /set mirc_colors on|off|auto (auto: in art).\n",
                 "Markup (not on IRC): <B>, <I>, <U>, <R>, <FONT COLOR=\"red\">\n",
                 "\n",
                 "Matrix:\n",
@@ -2154,7 +2169,13 @@ async fn handle_user_command(
         }
         Command::Set { name, value } => {
             ctx.var_store.set_var(name, value);
-            if name == "mouse" { ctx.config.appearance.mouse = !matches!(value.as_str(), "off" | "0" | "no" | "false"); }
+            let on = !matches!(value.as_str(), "" | "off" | "0" | "no" | "false");
+            match name.as_str() {
+                "mouse" => ctx.config.appearance.mouse = on || value.is_empty(),
+                "colors" => ctx.config.appearance.colors = value.clone(),
+                "mirc_colors" => ctx.config.appearance.mirc_colors = value.clone(),
+                _ => {}
+            }
             let msg = if value.is_empty() {
                 ChatMessage::notice(ProtocolType::Irc, "Status", &format!("Cleared variable: {}", name))
             } else {

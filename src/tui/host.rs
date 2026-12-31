@@ -58,6 +58,24 @@ impl Host {
         }
     }
 
+    /// Whether 24-bit colours arrive. tmux takes them always and converts
+    /// them when its terminal cannot show them; GNU screen garbles them.
+    pub fn exact_colors(self) -> bool {
+        self.exact_colors_from(|k| std::env::var(k).unwrap_or_default())
+    }
+
+    fn exact_colors_from(self, var: impl Fn(&str) -> String) -> bool {
+        match self {
+            Self::Tmux => true,
+            Self::Screen => false,
+            _ => {
+                let term = var("TERM");
+                term != "linux" && (matches!(var("COLORTERM").as_str(), "truecolor" | "24bit")
+                    || ["-direct", "ghostty", "kitty", "alacritty", "foot", "wezterm"].iter().any(|t| term.contains(t)))
+            }
+        }
+    }
+
     /// Which of our keys the multiplexer keeps for itself.
     pub fn key_note(self) -> Option<String> {
         match self {
@@ -113,6 +131,16 @@ mod tests {
         assert_eq!(parents(&["tuiui", "tmux: server"]), Some(Host::Tuiui));
         assert_eq!(parents(&["zsh", "screen-5.0.3"]), Some(Host::Screen));
         assert_eq!(parents(&["zsh", "xterm", "screenshot"]), None);
+    }
+
+    #[test]
+    fn exact_colors_where_they_arrive() {
+        let ok = |h: Host, term: &str, ct: &str| h.exact_colors_from(|k| if k == "TERM" { term.into() } else { ct.into() });
+        assert!(ok(Host::Terminal, "xterm-256color", "truecolor"));
+        assert!(ok(Host::Terminal, "xterm-ghostty", ""), "ssh does not pass COLORTERM on");
+        assert!(!ok(Host::Terminal, "xterm-256color", ""));
+        assert!(!ok(Host::Terminal, "linux", "truecolor"), "text console");
+        assert!(ok(Host::Tmux, "tmux-256color", "") && !ok(Host::Screen, "screen", "truecolor"));
     }
 
     #[test]

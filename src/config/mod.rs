@@ -266,15 +266,23 @@ pub struct AppearanceConfig {
     /// Mouse wheel and clicks. Off leaves the mouse to the terminal.
     #[serde(default = "default_true")]
     pub mouse: bool,
+    /// "24bit", "256", or "auto" for what the terminal says it can do.
+    #[serde(default = "default_colors")]
+    pub colors: String,
+    /// IRC colours 0-15 as in mIRC: "on", "off" for the terminal's own 16,
+    /// or "auto" for drawings only.
+    #[serde(default = "default_colors")]
+    pub mirc_colors: String,
 }
 
 impl Default for AppearanceConfig {
     fn default() -> Self {
-        Self { theme: default_theme_name(), custom_colors: HashMap::new(), show_timestamps: true, clock_24h: true, max_scrollback: default_scrollback(), mouse: true }
+        Self { theme: default_theme_name(), custom_colors: HashMap::new(), show_timestamps: true, clock_24h: true, max_scrollback: default_scrollback(), mouse: true, colors: default_colors(), mirc_colors: default_colors() }
     }
 }
 
 fn default_theme_name() -> String { "default".into() }
+fn default_colors() -> String { "auto".into() }
 fn default_true() -> bool { true }
 fn default_scrollback() -> usize { 5000 }
 

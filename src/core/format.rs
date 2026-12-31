@@ -9,12 +9,21 @@
 
 use std::borrow::Cow;
 
-/// Formatting of a piece of text. Colours are xterm 256-colour indexes;
-/// `None` is the default colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Color {
+    /// One of the 16 basic IRC colours.
+    Irc(u8),
+    /// An entry of the terminal's 256 colours.
+    Index(u8),
+    /// 0xRRGGBB
+    Rgb(u32),
+}
+
+/// Formatting of a piece of text; `None` is the default colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Attrs {
-    pub fg: Option<u8>,
-    pub bg: Option<u8>,
+    pub fg: Option<Color>,
+    pub bg: Option<Color>,
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
@@ -22,18 +31,91 @@ pub struct Attrs {
     pub reverse: bool,
 }
 
-/// IRC colours 0-98 as xterm indexes (99 is "default"). 0-15 use the
-/// terminal's own 16 colours, 16-98 are the extended mIRC palette.
-const IRC_COLORS: [u8; 99] = [
-    15, 0, 4, 2, 9, 1, 5, 3, 11, 10, 6, 14, 12, 13, 8, 7,
-    52, 94, 100, 58, 22, 29, 23, 24, 17, 54, 53, 89,
-    88, 130, 142, 64, 28, 35, 30, 25, 18, 91, 90, 125,
-    124, 166, 184, 106, 34, 49, 37, 33, 19, 129, 127, 161,
-    196, 208, 226, 154, 46, 86, 51, 75, 21, 171, 201, 198,
-    203, 215, 227, 191, 83, 122, 87, 111, 63, 177, 207, 205,
-    217, 223, 229, 193, 157, 158, 159, 153, 147, 183, 219, 212,
-    16, 233, 235, 237, 239, 241, 244, 247, 250, 254, 231,
+/// IRC colours 0-15 as indexes of the terminal's own 16 colours.
+const IRC_TERMINAL: [u8; 16] = [15, 0, 4, 2, 9, 1, 5, 3, 11, 10, 6, 14, 12, 13, 8, 7];
+
+/// IRC colours 0-98 as mIRC draws them (99 is "default").
+const IRC_RGB: [u32; 99] = [
+    0xFFFFFF, 0x000000, 0x00007F, 0x009300, 0xFF0000, 0x7F0000, 0x9C009C, 0xFC7F00,
+    0xFFFF00, 0x00FC00, 0x009393, 0x00FFFF, 0x0000FC, 0xFF00FF, 0x7F7F7F, 0xD2D2D2,
+    0x470000, 0x472100, 0x474700, 0x324700, 0x004700, 0x00472C,
+    0x004747, 0x002747, 0x000047, 0x2E0047, 0x470047, 0x47002A,
+    0x740000, 0x743A00, 0x747400, 0x517400, 0x007400, 0x007449,
+    0x007474, 0x004074, 0x000074, 0x4B0074, 0x740074, 0x740045,
+    0xB50000, 0xB56300, 0xB5B500, 0x7DB500, 0x00B500, 0x00B571,
+    0x00B5B5, 0x0063B5, 0x0000B5, 0x7500B5, 0xB500B5, 0xB5006B,
+    0xFF0000, 0xFF8C00, 0xFFFF00, 0xB2FF00, 0x00FF00, 0x00FFA0,
+    0x00FFFF, 0x008CFF, 0x0000FF, 0xA500FF, 0xFF00FF, 0xFF0098,
+    0xFF5959, 0xFFB459, 0xFFFF71, 0xCFFF60, 0x6FFF6F, 0x65FFC9,
+    0x6DFFFF, 0x59B4FF, 0x5959FF, 0xC459FF, 0xFF66FF, 0xFF59BC,
+    0xFF9C9C, 0xFFD39C, 0xFFFF9C, 0xE2FF9C, 0x9CFF9C, 0x9CFFDB,
+    0x9CFFFF, 0x9CD3FF, 0x9C9CFF, 0xDC9CFF, 0xFF9CFF, 0xFF94D3,
+    0x000000, 0x131313, 0x282828, 0x363636, 0x4D4D4D, 0x656565,
+    0x818181, 0x9F9F9F, 0xBCBCBC, 0xE2E2E2, 0xFFFFFF,
 ];
+
+/// How colours are written to the terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ColorMode {
+    /// The terminal takes 24-bit colours; otherwise the nearest of its 256.
+    pub exact: bool,
+    /// IRC colours 0-15 as in mIRC (`true`) or in the terminal's own 16.
+    /// `None`: as in mIRC in drawings, see [`ColorMode::for_message`].
+    pub mirc: Option<bool>,
+}
+
+impl ColorMode {
+    /// Settle `mirc` for one message. A drawing needs one set of colours: red
+    /// 4 and red 52 are the same red, and in the terminal's own shade the
+    /// first would stand out from the second. Text that only has a text
+    /// colour keeps the terminal's, which are chosen to be readable.
+    pub fn for_message(mut self, pieces: &[(String, Attrs)]) -> Self {
+        self.mirc.get_or_insert_with(|| {
+            pieces.iter().any(|(text, a)| {
+                a.bg.is_some() || matches!(a.fg, Some(Color::Rgb(_))) || text.chars().any(is_block)
+            })
+        });
+        self
+    }
+}
+
+/// Characters that drawings are filled with: blocks, shades, and the sixths
+/// and eighths of newer art.
+pub fn is_block(c: char) -> bool {
+    matches!(c, '\u{2580}'..='\u{259f}' | '\u{1fb00}'..='\u{1fb9f}' | '\u{1cd00}'..='\u{1cde5}' | '\u{25e2}'..='\u{25e5}')
+}
+
+impl Color {
+    pub fn to_terminal(self, mode: ColorMode) -> ratatui::style::Color {
+        use ratatui::style::Color as Out;
+        let rgb = match self {
+            Self::Irc(n) if mode.mirc != Some(true) => return Out::Indexed(IRC_TERMINAL[n as usize % 16]),
+            Self::Irc(n) => IRC_RGB[n as usize % 16],
+            // 16-255 are the same everywhere; written like the other exact
+            // colours, they cannot differ from them.
+            Self::Index(n) if n < 16 || !mode.exact => return Out::Indexed(n),
+            Self::Index(n) => index_rgb(n),
+            Self::Rgb(v) => v,
+        };
+        let [_, r, g, b] = rgb.to_be_bytes();
+        if mode.exact { Out::Rgb(r, g, b) } else { Out::Indexed(rgb_index(r, g, b)) }
+    }
+
+    fn irc(n: u8) -> Option<Self> {
+        if n < 16 { Some(Self::Irc(n)) } else { IRC_RGB.get(n as usize).map(|v| Self::Rgb(*v)) }
+    }
+}
+
+/// Entry 16-255 of the xterm colours: the 6x6x6 cube, then the grey ramp.
+fn index_rgb(n: u8) -> u32 {
+    let [r, g, b] = if n >= 232 {
+        [8 + (n - 232) * 10; 3]
+    } else {
+        let n = n.saturating_sub(16);
+        [n / 36, n / 6 % 6, n % 6].map(|v| if v == 0 { 0 } else { 55 + v * 40 })
+    };
+    u32::from_be_bytes([0, r, g, b])
+}
 
 /// Nearest entry of the xterm colour cube or grey ramp.
 fn rgb_index(r: u8, g: u8, b: u8) -> u8 {
@@ -67,13 +149,13 @@ fn two_digits(c: &[char], i: &mut usize) -> Option<u8> {
 }
 
 /// Exactly six hex digits at `*i`; advances past them.
-fn hex_color(c: &[char], i: &mut usize) -> Option<u8> {
+fn hex_color(c: &[char], i: &mut usize) -> Option<Color> {
     let mut v = 0u32;
     for ch in c.get(*i..*i + 6)? {
         v = v * 16 + ch.to_digit(16)?;
     }
     *i += 6;
-    Some(rgb_index((v >> 16) as u8, (v >> 8) as u8, v as u8))
+    Some(Color::Rgb(v))
 }
 
 /// Foreground and optional `,background` in either colour notation. `None`
@@ -105,17 +187,17 @@ fn sgr(params: &str, a: &mut Attrs) {
             24 => a.underline = false,
             27 => a.reverse = false,
             29 => a.strike = false,
-            n @ 30..=37 => a.fg = Some((n - 30) as u8),
-            n @ 40..=47 => a.bg = Some((n - 40) as u8),
-            n @ 90..=97 => a.fg = Some((n - 90 + 8) as u8),
-            n @ 100..=107 => a.bg = Some((n - 100 + 8) as u8),
+            n @ 30..=37 => a.fg = Some(Color::Index((n - 30) as u8)),
+            n @ 40..=47 => a.bg = Some(Color::Index((n - 40) as u8)),
+            n @ 90..=97 => a.fg = Some(Color::Index((n - 90 + 8) as u8)),
+            n @ 100..=107 => a.bg = Some(Color::Index((n - 100 + 8) as u8)),
             39 => a.fg = None,
             49 => a.bg = None,
             n @ (38 | 48) => {
                 let byte = |k: usize| p.get(k).map_or(0, |v| (*v).min(255) as u8);
                 let color = match p.get(i + 1) {
-                    Some(5) => { let v = byte(i + 2); i += 2; Some(v) }
-                    Some(2) => { let v = rgb_index(byte(i + 2), byte(i + 3), byte(i + 4)); i += 4; Some(v) }
+                    Some(5) => { let v = byte(i + 2); i += 2; Some(Color::Index(v)) }
+                    Some(2) => { let v = u32::from_be_bytes([0, byte(i + 2), byte(i + 3), byte(i + 4)]); i += 4; Some(Color::Rgb(v)) }
                     _ => None,
                 };
                 if color.is_some() {
@@ -182,8 +264,8 @@ pub fn parse(input: &str) -> Vec<(String, Attrs)> {
             '\x0f' => a = Attrs::default(),
             '\x03' => match color_pair(&c, &mut i, two_digits) {
                 Some((fg, bg)) => {
-                    a.fg = IRC_COLORS.get(fg as usize).copied();
-                    if let Some(bg) = bg { a.bg = IRC_COLORS.get(bg as usize).copied(); }
+                    a.fg = Color::irc(fg);
+                    if let Some(bg) = bg { a.bg = Color::irc(bg); }
                 }
                 None => { a.fg = None; a.bg = None; }
             },
@@ -267,13 +349,13 @@ mod tests {
 
     #[test]
     fn colors_with_one_and_two_digits() {
-        assert_eq!(one("\x034hi"), ("hi".into(), Attrs { fg: Some(9), ..Default::default() }));
-        assert_eq!(one("\x0304,01hi"), ("hi".into(), Attrs { fg: Some(9), bg: Some(0), ..Default::default() }));
+        assert_eq!(one("\x034hi"), ("hi".into(), Attrs { fg: Some(Color::Irc(4)), ..Default::default() }));
+        assert_eq!(one("\x0304,01hi"), ("hi".into(), Attrs { fg: Some(Color::Irc(4)), bg: Some(Color::Irc(1)), ..Default::default() }));
         // Only two digits belong to the colour.
         assert_eq!(one("\x030412").0, "12");
         // A comma without a colour after it is text.
         assert_eq!(one("\x034, ok").0, ", ok");
-        assert_eq!(one("\x0398x").1.fg, Some(231));
+        assert_eq!(one("\x0398x").1.fg, Some(Color::Rgb(0xFFFFFF)));
         assert_eq!(one("\x0399x").1.fg, None);
     }
 
@@ -286,23 +368,70 @@ mod tests {
 
     #[test]
     fn foreground_only_keeps_background() {
-        assert_eq!(parse("\x030,4a\x031b")[1].1, Attrs { fg: Some(0), bg: Some(9), ..Default::default() });
+        assert_eq!(parse("\x030,4a\x031b")[1].1, Attrs { fg: Some(Color::Irc(1)), bg: Some(Color::Irc(4)), ..Default::default() });
     }
 
     #[test]
     fn hex_colors() {
-        assert_eq!(one("\x04FF0000x").1.fg, Some(196));
-        assert_eq!(one("\x04ff0000,0000FFx").1.bg, Some(21));
+        assert_eq!(one("\x04FF0000x").1.fg, Some(Color::Rgb(0xFF0000)));
+        assert_eq!(one("\x04ff0000,0000FFx").1.bg, Some(Color::Rgb(0xFF)));
         assert_eq!(one("\x04zz").0, "zz");
-        assert_eq!(one("\x04808080x").1.fg, Some(244));
+        assert_eq!(one("\x04808080x").1.fg, Some(Color::Rgb(0x808080)));
+    }
+
+    #[test]
+    fn every_pair_of_text_and_background() {
+        for f in 0..99u8 {
+            for b in 0..99u8 {
+                let a = one(&format!("\x03{f:02},{b:02}\u{2580}")).1;
+                assert_eq!((a.fg, a.bg), (Color::irc(f), Color::irc(b)));
+                assert!(a.fg.is_some() && a.bg.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn colors_for_each_kind_of_terminal() {
+        use ratatui::style::Color as Out;
+        let sky = one("\x0335x").1.fg.unwrap();
+        let mode = |exact, mirc| ColorMode { exact, mirc: Some(mirc) };
+        assert_eq!(sky.to_terminal(mode(true, false)), Out::Rgb(0, 0x40, 0x74));
+        assert_eq!(sky.to_terminal(mode(false, false)), Out::Indexed(24), "nearest of 256");
+        assert_eq!(Color::Rgb(0x808080).to_terminal(mode(false, false)), Out::Indexed(244));
+        assert_eq!(Color::Irc(12).to_terminal(mode(true, false)), Out::Indexed(12), "follows the theme");
+        assert_eq!(Color::Irc(12).to_terminal(mode(true, true)), Out::Rgb(0, 0, 0xFC));
+        assert_eq!(Color::Irc(12).to_terminal(mode(false, true)), Out::Indexed(21));
+        assert_eq!(Color::Index(208).to_terminal(mode(false, true)), Out::Indexed(208));
+        assert_eq!(Color::Index(208).to_terminal(mode(true, true)), Out::Rgb(255, 135, 0));
+        assert_eq!(Color::Index(9).to_terminal(mode(true, true)), Out::Indexed(9));
+        for n in 16..=255u8 {
+            let [_, r, g, b] = index_rgb(n).to_be_bytes();
+            assert_eq!(index_rgb(rgb_index(r, g, b)), index_rgb(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn drawings_use_one_set_of_colors() {
+        let mirc = |s: &str| ColorMode::default().for_message(&parse(s)).mirc.unwrap();
+        assert!(!mirc("hello") && !mirc("\x034red text\x03 and \x0312blue"));
+        assert!(mirc("\x034,1on black") && mirc("\x034\u{2588}") && mirc("\x0352x") && mirc("\x034\u{1fb00}"));
+        let off = ColorMode { mirc: Some(false), ..Default::default() };
+        assert_eq!(off.for_message(&parse("\x034\u{2588}")).mirc, Some(false));
+        // Every pair of equal colours is sent the same way.
+        for exact in [true, false] {
+            let mode = ColorMode { exact, mirc: Some(true) };
+            for (a, b) in [(4, 52), (1, 88), (0, 98), (8, 54), (11, 58), (13, 62)] {
+                assert_eq!(Color::irc(a).unwrap().to_terminal(mode), Color::irc(b).unwrap().to_terminal(mode), "{a} {b}");
+            }
+        }
     }
 
     #[test]
     fn ansi_sequences() {
-        assert_eq!(one("\x1b[1;31;44mx").1, Attrs { fg: Some(1), bg: Some(4), bold: true, ..Default::default() });
-        assert_eq!(one("\x1b[38;5;208mx").1.fg, Some(208));
-        assert_eq!(one("\x1b[38;2;255;0;0mx").1.fg, Some(196));
-        assert_eq!(one("\x1b[91mx\x1b[0m").1.fg, Some(9));
+        assert_eq!(one("\x1b[1;31;44mx").1, Attrs { fg: Some(Color::Index(1)), bg: Some(Color::Index(4)), bold: true, ..Default::default() });
+        assert_eq!(one("\x1b[38;5;208mx").1.fg, Some(Color::Index(208)));
+        assert_eq!(one("\x1b[38;2;255;0;0mx").1.fg, Some(Color::Rgb(0xFF0000)));
+        assert_eq!(one("\x1b[91mx\x1b[0m").1.fg, Some(Color::Index(9)));
     }
 
     #[test]

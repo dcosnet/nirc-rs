@@ -1,4 +1,4 @@
-# nirc-rs 0.15.0 — six chat networks, one naim-style terminal
+# nirc-rs 0.16.0 — six chat networks, one naim-style terminal
 
 *Jeremy Anderson · dcos.net · GPL-3.0-or-later*
 
@@ -7,6 +7,13 @@ one input line at the bottom, a window list down the side, and keys that
 never make you reach for a mouse. nirc-rs keeps that layout and puts
 today's networks behind it — IRC, Matrix, ADC/DC++, Discord, Stoat and DCTS —
 in a single Rust binary with no browser engine and no JavaScript runtime.
+
+## 0.16.0: the artist's colours
+
+Art in the extended mIRC colours is shown in exactly the shades it was drawn
+in, on every terminal with 24-bit colour, and in the nearest ones elsewhere.
+The sixteen basic colours join in where a message is a drawing, so blocks
+that should blend do.
 
 ## 0.15.0: the mouse
 

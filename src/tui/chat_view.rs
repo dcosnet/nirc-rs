@@ -34,6 +34,7 @@
 //! `COLOR="#RRGGBB"` (nearest of 8 colours). Tags nest; anything else in
 //! angle brackets is shown as typed.
 
+use crate::core::format::{Color as AnsiColor, ColorMode};
 use crate::core::message::{ChatMessage, MessageKind};
 use crate::core::protocol::ProtocolType;
 use crate::tui::foundation::{NaimColor, NaimPalette, NaimStyle, Theme};
@@ -59,6 +60,7 @@ pub struct ChatView<'a> {
     scroll_offset: usize,
     /// Draw the `[HH:MM:SS]` column (`appearance.show_timestamps`).
     timestamps: bool,
+    colors: ColorMode,
 }
 
 impl<'a> ChatView<'a> {
@@ -93,12 +95,19 @@ impl<'a> ChatView<'a> {
             highlight_nicks: highlight_nicks.clone(),
             scroll_offset,
             timestamps: true,
+            colors: ColorMode::default(),
         }
     }
 
     /// Show or hide the timestamp column.
     pub fn timestamps(mut self, on: bool) -> Self {
         self.timestamps = on;
+        self
+    }
+
+    /// What the terminal can show.
+    pub fn colors(mut self, mode: ColorMode) -> Self {
+        self.colors = mode;
         self
     }
 
@@ -266,7 +275,7 @@ impl ChatView<'_> {
         for (i, msg) in self.messages.iter().enumerate() {
             let (head, style) = self.head(msg);
             let head_width: usize = head.iter().map(|(t, _)| t.width()).sum();
-            rows += wrap_text(&Body::new(msg, style).text, width.saturating_sub(head_width), width).len();
+            rows += wrap_text(&Body::new(msg, style, self.colors).text, width.saturating_sub(head_width), width).len();
             if rows >= area.height as usize { return self.messages.len() - 1 - i; }
         }
         0
@@ -290,7 +299,7 @@ impl Widget for ChatView<'_> {
             }
             let (head, style) = self.head(msg);
             let head_width: usize = head.iter().map(|(t, _)| t.width()).sum();
-            let body = Body::new(msg, style);
+            let body = Body::new(msg, style, self.colors);
             let rows = wrap_text(&body.text, width.saturating_sub(head_width), width);
             for (k, row) in rows.iter().enumerate().rev() {
                 if bottom == area.y {
@@ -325,11 +334,13 @@ struct Body {
 impl Body {
     /// Formatting codes become styles; markup tags too, except on IRC, where
     /// `<b>` or `<stdio.h>` is something a person typed. URLs are underlined.
-    fn new(msg: &ChatMessage, base: Style) -> Self {
+    fn new(msg: &ChatMessage, base: Style, colors: ColorMode) -> Self {
         let mut text = String::new();
         let mut runs: Vec<(usize, Style)> = Vec::new();
-        for (piece, attrs) in crate::core::format::parse(&msg.body) {
-            let style = attrs_style(attrs, base);
+        let pieces = crate::core::format::parse(&msg.body);
+        let colors = colors.for_message(&pieces);
+        for (piece, attrs) in pieces {
+            let style = attrs_style(attrs, base, colors);
             let parts = if msg.protocol == ProtocolType::Irc { vec![(piece, style)] } else { parse_markup(&piece, style) };
             for (t, st) in parts {
                 text.push_str(&t);
@@ -348,7 +359,16 @@ impl Body {
         for &(end, style) in &self.runs {
             let (a, b) = (start.max(row.start), end.min(row.end));
             if a < b && x < max_x {
+                let from = x;
                 x = buf.set_stringn(x, y, &self.text[a..b], (max_x - x) as usize, style).0;
+                // Bold makes many terminals brighten the text colour but not
+                // the background, which would show between two blocks.
+                for cx in from..x {
+                    let cell = &mut buf[(cx, y)];
+                    if cell.symbol().chars().next().is_some_and(crate::core::format::is_block) {
+                        cell.modifier.remove(Modifier::BOLD);
+                    }
+                }
             }
             start = end;
         }
@@ -372,10 +392,15 @@ fn underline(runs: Vec<(usize, Style)>, from: usize, to: usize) -> Vec<(usize, S
 }
 
 /// Formatting on top of the style a message line has.
-fn attrs_style(a: crate::core::format::Attrs, base: Style) -> Style {
+fn attrs_style(a: crate::core::format::Attrs, base: Style, colors: ColorMode) -> Style {
     let mut s = base;
-    if let Some(c) = a.fg { s = s.fg(Color::Indexed(c)); }
-    if let Some(c) = a.bg { s = s.bg(Color::Indexed(c)); }
+    // In ANSI art bold is how the bright colours 8-15 are written.
+    let fg = match a.fg {
+        Some(AnsiColor::Index(n)) if n < 8 && a.bold => Some(AnsiColor::Index(n + 8)),
+        c => c,
+    };
+    if let Some(c) = fg { s = s.fg(c.to_terminal(colors)); }
+    if let Some(c) = a.bg { s = s.bg(c.to_terminal(colors)); }
     for (on, m) in [
         (a.bold, Modifier::BOLD),
         (a.italic, Modifier::ITALIC),
@@ -501,9 +526,17 @@ mod view_tests {
     fn colors_reach_the_screen() {
         let (rows, buf) = draw(&[msg("\x030,4 \u{2588}\x0f ok")], 20, 1);
         assert_eq!(rows[0], "<al>  \u{2588} ok");
-        assert_eq!((buf[(5, 0)].fg, buf[(5, 0)].bg), (Color::Indexed(15), Color::Indexed(9)));
-        assert_eq!(buf[(6, 0)].bg, Color::Indexed(9));
+        assert_eq!((buf[(5, 0)].fg, buf[(5, 0)].bg), (Color::Indexed(231), Color::Indexed(196)));
+        assert_eq!(buf[(6, 0)].bg, Color::Indexed(196));
         assert_eq!(buf[(8, 0)].bg, Color::Reset);
+    }
+
+    #[test]
+    fn blocks_are_never_bold() {
+        let (_, buf) = draw(&[msg("\x02\x035,5\u{2588}a\x03 \x1b[31mb")], 20, 1);
+        assert!(!buf[(5, 0)].modifier.contains(Modifier::BOLD) && buf[(6, 0)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(5, 0)].fg, buf[(5, 0)].bg);
+        assert_eq!(buf[(8, 0)].fg, Color::Indexed(9), "bold red is bright red");
     }
 
     #[test]

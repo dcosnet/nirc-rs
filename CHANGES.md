@@ -4,6 +4,25 @@ This file summarizes the patch batches applied to nirc-rs, newest first.
 
 ---
 
+## 0.16.0 — Exact colours
+
+**Date:** 2026-12-30
+
+- IRC colours 16-98, hex colours and 24-bit ANSI colours are shown exactly on
+  terminals with 24-bit colour, tmux included. On others the nearest of the
+  256 colours is used; some extended colours came out much too light.
+- `colors = "auto"`, `"24bit"` or `"256"` under `[appearance]`, or
+  `/set colors 24bit`, for when the terminal does not say what it can do.
+- Blocks of one colour blend. In drawings (block characters, background
+  colours or extended colours) the colours 0-15 are the ones of mIRC, so red 4
+  equals red 52. Ordinary text keeps the colours of your terminal's theme.
+  `mirc_colors = "on"` or `"off"` decides it for all messages.
+- Blocks are never sent as bold: many terminals brighten bold text but not
+  its background. In ANSI colours, bold plus 30-37 gives the bright colour.
+- Tested with all 9,801 pairs of text and background colour.
+
+---
+
 ## 0.15.0 — Mouse, tmux and friends
 
 **Date:** 2026-12-30
