@@ -89,6 +89,8 @@ pub struct WinlistWidget<'a> {
     winlistheight: u8,
     /// Connection name shown in the header (e.g. "IRC").
     connection_name: &'a str,
+    /// First entry to show, when scrolled with the mouse wheel.
+    top: Option<usize>,
 }
 
 impl<'a> WinlistWidget<'a> {
@@ -108,30 +110,39 @@ impl<'a> WinlistWidget<'a> {
             winlistchars: winlistchars.max(6),
             winlistheight: winlistheight.clamp(10, 100),
             connection_name,
+            top: None,
         }
     }
 
+    /// Show the list from entry `top` instead of around the active one.
+    pub fn top_entry(mut self, top: Option<usize>) -> Self { self.top = top; self }
+
+    /// The part of `area` the list covers, and the entries in it. The first
+    /// row is the header, each entry has one row below it.
+    pub fn layout(&self, area: Rect) -> Option<(Rect, std::ops::Range<usize>)> {
+        if self.tabs.is_empty() || area.width < 8 || area.height < 3 {
+            return None;
+        }
+        let total = self.tabs.len();
+        let width = self.winlistchars.min(area.width);
+        // winlistheight% of the chat area, but at least header + 1 entry.
+        let available = ((area.height as u32 * self.winlistheight as u32) / 100).max(2) as usize;
+        let height = (total + 1).min(available).min(area.height as usize);
+        // On the right edge, bottom-aligned.
+        let covered = Rect::new(area.x + area.width - width, area.y + area.height - height as u16, width, height as u16);
+        let lines = height - 1;
+        // Unless scrolled, keep the active entry visible.
+        let start = self.top.unwrap_or_else(|| self.active_idx.saturating_sub(lines / 2)).min(total - lines);
+        Some((covered, start..start + lines))
+    }
 }
 
 impl Widget for WinlistWidget<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        if self.tabs.is_empty() || area.width < 8 || area.height < 3 {
-            return;
-        }
-
-        let total_width = self.winlistchars.min(area.width);
+        let Some((covered, shown)) = self.layout(area) else { return };
+        let (x, y, widget_height) = (covered.x, covered.y, covered.height);
         // Rightmost column is the vertical border; rest is content.
-        let content_width = total_width.saturating_sub(1);
-
-        // Header (1 line) + entries. Max entries = content capacity.
-        let max_entry_lines = self.tabs.len() as u16 + 1;
-        // Height = winlistheight% of chat area, but at least 2 (header + 1 entry).
-        let available_height = ((area.height as u32 * self.winlistheight as u32) / 100) as u16;
-        let widget_height = max_entry_lines.min(available_height.max(2)).min(area.height);
-
-        // Position on the RIGHT edge of the area, bottom-aligned.
-        let x = area.x + area.width - total_width;
-        let y = area.y + area.height.saturating_sub(widget_height);
+        let content_width = covered.width.saturating_sub(1);
 
         // ── Background fill ─────────────────────────────────────────────
         let bg_style = NaimStyle::pair(NaimColor::White, self.palette.winlist_bg);
@@ -161,25 +172,8 @@ impl Widget for WinlistWidget<'_> {
         let header_style = NaimStyle::bold_pair(NaimColor::White, self.palette.winlist_bg);
         buf.set_string(x, y, &header_padded, header_style);
 
-        // ── Determine visible entries ───────────────────────────────────
-        let avail_lines = widget_height.saturating_sub(1) as usize; // -1 for header
-        if avail_lines == 0 {
-            return;
-        }
-
-        let total_entries = self.tabs.len();
-        let (start, end) = if total_entries <= avail_lines {
-            (0, total_entries)
-        } else {
-            // Scroll to keep the active tab visible.
-            let mut s = self.active_idx.saturating_sub(avail_lines / 2);
-            if s + avail_lines > total_entries {
-                s = total_entries.saturating_sub(avail_lines);
-            }
-            (s, s + avail_lines)
-        };
-
-        let visible: Vec<&WinlistEntry<'_>> = self.tabs[start..end].iter().collect();
+        let (start, total_entries) = (shown.start, self.tabs.len());
+        let visible = &self.tabs[shown];
 
         for (i, tab) in visible.iter().enumerate() {
             let global_idx = start + i;
@@ -274,6 +268,36 @@ impl Widget for WinlistWidget<'_> {
             // Render the right-justified title after prefix (+ badge if shown).
             let title_x = x + (prefix_char_count + badge_width) as u16;
             buf.set_string(title_x, cy, &padded_title, entry_style);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_matches_what_is_drawn() {
+        let names: Vec<String> = (0..30).map(|i| format!("#chan{i}")).collect();
+        let entries: Vec<WinlistEntry> = names.iter()
+            .map(|n| WinlistEntry { id: n, title: n, protocol: ProtocolType::Irc, unread: 0, highlights: 0 }).collect();
+        let palette = NaimPalette::default();
+        for (count, height) in [(30, 24), (3, 24), (1, 3), (30, 3), (30, 4)] {
+            for top in [None, Some(0), Some(7), Some(999)] {
+                for active in [0, count - 1] {
+                    let area = Rect::new(0, 1, 60, height);
+                    let list = || WinlistWidget::new(&entries[..count], active, &palette, 16, 90, "IRC").top_entry(top);
+                    let (covered, shown) = list().layout(area).unwrap();
+                    assert!(top.is_some() || shown.contains(&active));
+                    let mut buf = Buffer::empty(Rect::new(0, 0, 60, height + 1));
+                    list().render(area, &mut buf);
+                    assert_eq!(covered.height as usize, shown.len() + 1);
+                    for (row, i) in (covered.y + 1..).zip(shown) {
+                        let text: String = (covered.x..covered.right() - 1).map(|x| buf[(x, row)].symbol()).collect();
+                        assert!(text.ends_with(&format!(" {}", names[i])), "{text:?} is not {}", names[i]);
+                    }
+                }
+            }
         }
     }
 }

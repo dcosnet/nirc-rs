@@ -257,6 +257,22 @@ impl<'a> ChatView<'a> {
     }
 }
 
+impl ChatView<'_> {
+    /// The scroll offset at which the oldest message is at the top.
+    pub fn max_scroll(&self, area: Rect) -> usize {
+        let indent = self.ts_width().min(area.width.saturating_sub(1));
+        let width = (area.width - indent) as usize;
+        let mut rows = 0;
+        for (i, msg) in self.messages.iter().enumerate() {
+            let (head, style) = self.head(msg);
+            let head_width: usize = head.iter().map(|(t, _)| t.width()).sum();
+            rows += wrap_text(&Body::new(msg, style).text, width.saturating_sub(head_width), width).len();
+            if rows >= area.height as usize { return self.messages.len() - 1 - i; }
+        }
+        0
+    }
+}
+
 impl Widget for ChatView<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         if area.height == 0 || area.width == 0 || self.messages.is_empty() {

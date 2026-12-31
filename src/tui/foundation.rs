@@ -5,7 +5,7 @@
 //! ratatui Styles, plus the Tui terminal wrapper and event polling.
 
 use crossterm::{
-    event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEvent, KeyEventKind},
+    event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event, KeyEvent, KeyEventKind, MouseButton, MouseEventKind},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -19,6 +19,8 @@ pub type TuiResult<T> = Result<T, io::Error>;
 
 pub struct Tui {
     terminal: Terminal<CrosstermBackend<io::Stdout>>,
+    mouse: bool,
+    restored: bool,
 }
 
 impl Tui {
@@ -54,24 +56,42 @@ impl Tui {
         std::panic::set_hook(Box::new(move |info| {
             if std::thread::current().id() == ui {
                 let _ = disable_raw_mode();
-                let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen, crossterm::cursor::Show);
+                let _ = execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste, LeaveAlternateScreen, crossterm::cursor::Show);
                 report(info);
             } else {
                 tracing::error!("internal error: {info}");
             }
         }));
         execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
+        // Remember the window or pane title; leaving puts it back.
+        execute!(io::stdout(), crossterm::style::Print("\x1b[22;0t"))?;
         let backend = CrosstermBackend::new(io::stdout());
         let terminal = Terminal::new(backend)?;
         info!("TUI initialized (UTF-8 locale forced)");
-        Ok(Self { terminal })
+        Ok(Self { terminal, mouse: false, restored: false })
     }
 
     pub fn restore(&mut self) -> TuiResult<()> {
+        if std::mem::replace(&mut self.restored, true) { return Ok(()); }
         disable_raw_mode()?;
-        execute!(self.terminal.backend_mut(), DisableBracketedPaste, LeaveAlternateScreen)?;
+        execute!(self.terminal.backend_mut(), DisableMouseCapture, DisableBracketedPaste, LeaveAlternateScreen)?;
+        // An empty title first, for terminals that keep no stack of titles.
+        execute!(self.terminal.backend_mut(), crossterm::style::Print("\x1b]0;\x07\x1b[23;0t"))?;
         self.terminal.show_cursor()?;
         Ok(())
+    }
+
+    /// Take mouse clicks and the wheel, or leave them to the terminal.
+    pub fn set_mouse(&mut self, on: bool) -> TuiResult<()> {
+        if on == self.mouse { return Ok(()); }
+        self.mouse = on;
+        if on {
+            // Buttons and wheel only. EnableMouseCapture also reports every
+            // movement, each of which would redraw the screen.
+            execute!(io::stdout(), crossterm::style::Print("\x1b[?1000h\x1b[?1006h"))
+        } else {
+            execute!(io::stdout(), DisableMouseCapture)
+        }
     }
 
     /// Wipe the terminal so the next draw repaints every cell (Ctrl-L
@@ -103,6 +123,10 @@ pub enum TuiEvent {
     Key(KeyEvent),
     Resize,
     Paste(String),
+    /// Left button pressed at (column, row).
+    Click(u16, u16),
+    /// Wheel turned at (column, row).
+    Wheel { up: bool, at: (u16, u16) },
     Tick,
 }
 
@@ -113,6 +137,12 @@ pub fn poll_event(timeout_ms: u64) -> TuiResult<Option<TuiEvent>> {
             Event::Key(k) => Ok(Some(TuiEvent::Key(k))),
             Event::Resize(..) => Ok(Some(TuiEvent::Resize)),
             Event::Paste(s) => Ok(Some(TuiEvent::Paste(s))),
+            Event::Mouse(m) => Ok(match m.kind {
+                MouseEventKind::Down(MouseButton::Left) => Some(TuiEvent::Click(m.column, m.row)),
+                MouseEventKind::ScrollUp => Some(TuiEvent::Wheel { up: true, at: (m.column, m.row) }),
+                MouseEventKind::ScrollDown => Some(TuiEvent::Wheel { up: false, at: (m.column, m.row) }),
+                _ => None,
+            }),
             _ => Ok(None),
         }
     } else {

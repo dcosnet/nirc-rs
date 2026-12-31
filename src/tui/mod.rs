@@ -2,6 +2,7 @@
 //!
 //! Modules:
 //! - `foundation`: Terminal wrapper, events, NaimColor/NaimPalette/NaimStyle, Theme
+//! - `host`: Detects tmux, ttmux, tuiui, screen and Zellij, and what differs there
 //! - `chat_view`: Chat message rendering with naim formatting + HTML-like markup (A4)
 //! - `input_bar`: Bare input bar, status bar, naim key bindings
 //! - `winlist`: Naim-style right-side window list panel
@@ -10,6 +11,7 @@
 //! - `menubar`: F1 dropdown menu bar
 
 pub mod foundation;
+pub mod host;
 pub mod chat_view;
 pub mod input_bar;
 pub mod winlist;

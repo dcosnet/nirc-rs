@@ -4,6 +4,24 @@ This file summarizes the patch batches applied to nirc-rs, newest first.
 
 ---
 
+## 0.15.0 — Mouse, tmux and friends
+
+**Date:** 2026-12-30
+
+- The mouse wheel scrolls the window, the window list when the pointer is on
+  it, and the debug console.
+- A click on a name in the window list shows that window.
+- `mouse = false` under `[appearance]`, or `/set mouse off`, leaves the mouse
+  to the terminal. `Shift`+drag selects text either way.
+- tmux, ttmux, tuiui, GNU screen and Zellij are recognised, also when one
+  runs inside another. `/help` names the keys they keep for themselves, and
+  `/version` shows where nirc-rs runs.
+- The title of the terminal or pane is put back on exit.
+- While you read back, new messages no longer move the text.
+- Scrolling up stops at the oldest message, so scrolling down reacts at once.
+
+---
+
 ## 0.14.0 — One Status window, active windows first
 
 **Date:** 2026-12-30

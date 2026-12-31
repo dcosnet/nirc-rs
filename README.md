@@ -9,7 +9,7 @@ terminal window, laid out the way naim was: a chat area, a one-line status
 bar on top, a one-line input bar below, and a window list on the right. No
 browser engine, no JavaScript runtime.
 
-**Version:** 0.14.0
+**Version:** 0.15.0
 **License:** GPL-3.0-or-later
 **Author:** Jeremy Anderson — dcos.net
 **Repository:** https://github.com/dcosnet/nirc-rs
@@ -63,6 +63,16 @@ message, then to the others by how many messages are waiting in them. Once
 you have seen them all it walks through the windows in the order they were
 opened, across all protocols. Only messages from people count, not joins or
 server notices. The status bar shows how many windows are active.
+
+The mouse wheel scrolls the window, or the window list when the pointer is on
+it. Click a name in the list to show that window. To select text as usual,
+hold `Shift` while dragging (`Option` in some macOS terminals), or type
+`/set mouse off`.
+
+nirc-rs notices when it runs in tmux, ttmux, tuiui, GNU screen or Zellij;
+`/version` shows which. The mouse works in all of them without settings
+there. `/help` names the keys the
+multiplexer keeps for itself, such as `Ctrl-B` in tmux.
 
 Everything that belongs to no conversation (server messages, errors, command
 output, notices from services) goes to the one `Status` window. With several
@@ -357,6 +367,7 @@ sasl_password = "your-password"
 theme = "default"               # default | solarized | gruvbox | dracula
 show_timestamps = true
 max_scrollback = 5000
+mouse = true                    # false leaves the mouse to the terminal
 
 [appearance.custom_colors]
 # accent = "#FF79C6"

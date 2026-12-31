@@ -263,11 +263,14 @@ pub struct AppearanceConfig {
     /// Maximum scrollback messages per tab.
     #[serde(default = "default_scrollback")]
     pub max_scrollback: usize,
+    /// Mouse wheel and clicks. Off leaves the mouse to the terminal.
+    #[serde(default = "default_true")]
+    pub mouse: bool,
 }
 
 impl Default for AppearanceConfig {
     fn default() -> Self {
-        Self { theme: default_theme_name(), custom_colors: HashMap::new(), show_timestamps: true, clock_24h: true, max_scrollback: default_scrollback() }
+        Self { theme: default_theme_name(), custom_colors: HashMap::new(), show_timestamps: true, clock_24h: true, max_scrollback: default_scrollback(), mouse: true }
     }
 }
 

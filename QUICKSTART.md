@@ -202,6 +202,7 @@ The tab title and status bar update immediately to reflect your new nick.
 - `Ctrl-B` — jump back to the previously active window
 - `Ctrl-P` — go to previous buffer
 - `Ctrl-A` — same as `Ctrl-N`
+- Mouse — wheel scrolls, a click on a name in the window list shows it; `Shift`+drag selects text
 - `Tab` — completes a nick, channel or command; on an empty line, the next window
 - `F4` — toggle the window list sidebar
 

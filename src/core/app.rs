@@ -88,13 +88,8 @@ pub struct Tab {
     /// the user switches to this tab. Drives the Red winlist color so
     /// the user can see at a glance which channels mentioned them.
     highlights: usize,
-    /// `true` when the tab's scroll is frozen at a highlight message.
-    /// While frozen, new messages accumulate but the view stays locked
-    /// on the highlight line — the user must press PgDn or switch to the
-    /// tab to release the lock and catch up. Set when a highlight arrives
-    /// in a non-active tab; cleared when the user switches to the tab
-    /// or manually scrolls to the bottom.
-    highlight_locked: bool,
+    /// Messages between the end and the lowest one shown; 0 follows new ones.
+    pub scroll: usize,
     /// Messages from people that arrived while this window was not shown.
     /// Joins, quits and server notices do not count. Drives Ctrl-N.
     waiting: usize,
@@ -123,7 +118,7 @@ impl Tab {
     pub const MAX_MESSAGES: usize = 10_000;
 
     pub fn new(id: String, title: String, protocol: ProtocolType, is_server: bool) -> Self {
-        Self { id, title, protocol, is_server, messages: Vec::new(), unread: 0, input: String::new(), input_cursor: 0, last_activity: None, joined: false, hidden: false, cmd_history: VecDeque::new(), history_pos: None, _history_saved_input: None, highlights: 0, highlight_locked: false, waiting: 0, waiting_seq: 0, members: BTreeSet::new() }
+        Self { id, title, protocol, is_server, messages: Vec::new(), unread: 0, input: String::new(), input_cursor: 0, last_activity: None, joined: false, hidden: false, cmd_history: VecDeque::new(), history_pos: None, _history_saved_input: None, highlights: 0, scroll: 0, waiting: 0, waiting_seq: 0, members: BTreeSet::new() }
     }
     pub fn push(&mut self, msg: ChatMessage) {
         if msg.kind != MessageKind::Error { self.unread += 1; }
@@ -137,6 +132,8 @@ impl Tab {
             self.last_activity = Some(Instant::now());
         }
         self.messages.push(msg);
+        // Someone reading back keeps the same text in view.
+        if self.scroll > 0 { self.scroll += 1; }
         // Bound memory + per-frame clone cost. Drain from the front so the
         // most recent `MAX_MESSAGES` are always retained. `drain` on a Vec
         // is O(n) on the *surviving* tail (it memmoves), but we only do
@@ -169,22 +166,14 @@ impl Tab {
     /// scroll lock. Called when the user switches to this tab.
     pub fn mark_highlights_seen(&mut self) {
         self.highlights = 0;
-        self.highlight_locked = false;
     }
-    /// Whether this tab's scroll is frozen at a highlight message.
-    /// While true, the main loop increments `scroll_offsets[tab_idx]` on
-    /// each new message to keep the highlight visible.
-    pub fn is_highlight_locked(&self) -> bool { self.highlight_locked }
-    /// Set the scroll-lock flag. Called by the main loop when a highlight
-    /// arrives on a non-active tab.
-    pub fn set_highlight_locked(&mut self, locked: bool) { self.highlight_locked = locked; }
     /// Record a highlight on this tab. Increments the unseen-highlight
     /// counter. Does NOT set the scroll lock — the caller (main loop)
     /// decides whether to lock based on whether this is the active tab.
     pub fn record_highlight(&mut self) {
         self.highlights += 1;
     }
-    pub fn clear(&mut self) { self.messages.clear(); self.unread = 0; self.last_activity = None; self.highlights = 0; self.highlight_locked = false; self.waiting = 0; }
+    pub fn clear(&mut self) { self.messages.clear(); self.unread = 0; self.last_activity = None; self.highlights = 0; self.scroll = 0; self.waiting = 0; }
     /// Return a reference to this tab's message buffer (for history persistence).
     pub fn messages(&self) -> &[ChatMessage] { &self.messages }
     /// Prepend messages (for loading scrollback from disk).
@@ -483,6 +472,7 @@ impl App {
             // is also released — the view will follow the tail again.
             self.tabs[idx].mark_highlights_seen();
             self.tabs[idx].waiting = 0;
+            self.tabs[idx].scroll = 0;
             self.tabs[idx].mark_read();
             self.active_tab = idx;
         }
@@ -507,10 +497,12 @@ impl App {
         for (i, t) in self.tabs.iter().enumerate() {
             self.tab_index.insert(t.id.clone(), i);
         }
+        let closing_shown = idx == self.active_tab;
         // The windows after it moved up by one.
         if idx < self.active_tab { self.active_tab -= 1; }
         if self.active_tab >= self.tabs.len() { self.active_tab = self.tabs.len() - 1; }
         let shown = &mut self.tabs[self.active_tab];
+        if closing_shown { shown.scroll = 0; }
         shown.waiting = 0;
         shown.mark_read();
     }
@@ -619,10 +611,7 @@ impl App {
         }
         // Highlight detection: if this message mentions our nick (or any
         // configured highlight word) and isn't from ourselves, record a
-        // highlight on the tab. If this ISN'T the active tab, also set the
-        // scroll-lock flag so the main loop freezes the view at the
-        // highlight line. The main loop reads `is_highlight_locked()` after
-        // `route_message` returns and adjusts `scroll_offsets` accordingly.
+        // highlight on the tab.
         let is_highlight = self.is_highlight_message(&msg);
         if idx != self.active_tab && !msg.is_own
             && matches!(msg.kind, MessageKind::Text | MessageKind::Action | MessageKind::Private)
@@ -635,12 +624,6 @@ impl App {
         if idx == self.active_tab { self.tabs[idx].mark_read(); }
         if is_highlight {
             self.tabs[idx].record_highlight();
-            // Only lock scroll if this isn't the active tab — if the user
-            // is already looking at this channel, there's no need to freeze
-            // the view; they'll see the highlight in real time.
-            if idx != self.active_tab {
-                self.tabs[idx].set_highlight_locked(true);
-            }
         }
     }
     pub fn insert_char(&mut self, c: char) {
@@ -1253,6 +1236,26 @@ mod tests {
     }
 
     #[test]
+    fn reading_back_is_not_disturbed_by_new_messages() {
+        let mut app = irc_app(2);
+        app.switch_tab(1);
+        for i in 0..20 { push_text(&mut app, 1, "bob", &format!("line {i}")); }
+        let lowest = |app: &App| {
+            let t = app.active_tab();
+            t.messages()[t.messages().len() - 1 - t.scroll].body.clone()
+        };
+        app.active_tab_mut().scroll = 5;
+        let before = lowest(&app);
+        push_text(&mut app, 1, "bob", "new");
+        assert_eq!(lowest(&app), before);
+        app.switch_tab(2);
+        app.switch_tab(1);
+        assert_eq!(lowest(&app), "new", "coming back shows the newest");
+        push_text(&mut app, 1, "bob", "newer");
+        assert_eq!(lowest(&app), "newer");
+    }
+
+    #[test]
     fn the_user_list_is_not_a_mention() {
         let mut app = irc_app(1);
         app.route_message(ChatMessage::notice(ProtocolType::Irc, "#0", "Users: @bob tester"));
@@ -1591,7 +1594,6 @@ mod tests {
         // #bar (index 1) should have 1 highlight and be scroll-locked.
         let bar = app.tab_at(1).unwrap();
         assert_eq!(bar.highlight_count(), 1, "highlight should be counted");
-        assert!(bar.is_highlight_locked(), "non-active tab with highlight should be scroll-locked");
     }
 
     /// A highlight on the ACTIVE tab should NOT set the scroll-lock —
@@ -1605,7 +1607,6 @@ mod tests {
         app.route_message(msg);
         let foo = app.tab_at(0).unwrap();
         assert_eq!(foo.highlight_count(), 1, "highlight should be counted");
-        assert!(!foo.is_highlight_locked(), "active tab should NOT be scroll-locked");
     }
 
     /// Switching to a tab with highlights clears the counter and lock.
@@ -1620,11 +1621,9 @@ mod tests {
         let msg = ChatMessage::text(ProtocolType::Irc, "#bar", "bob", "hey alice", false);
         app.route_message(msg);
         assert_eq!(app.tab_at(1).unwrap().highlight_count(), 1);
-        assert!(app.tab_at(1).unwrap().is_highlight_locked());
         // Switch to #bar — clears highlight + lock.
         app.switch_tab(1);
         assert_eq!(app.tab_at(1).unwrap().highlight_count(), 0, "highlight should be cleared");
-        assert!(!app.tab_at(1).unwrap().is_highlight_locked(), "lock should be released");
     }
 
     /// Our own messages should never trigger a highlight, even if they

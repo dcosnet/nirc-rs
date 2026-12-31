@@ -62,10 +62,14 @@ struct AppContext {
     config: config::NaimConfig,
     active_tab_idx: usize,
     connected_protocols: Vec<ProtocolType>,
-    /// Per-tab scroll offset (lines from the bottom). 0 = following tail.
-    /// A7 scroll lock: non-zero means user has scrolled up; new messages
-    /// won't auto-scroll the view until user releases (PgDn to bottom).
-    scroll_offsets: std::collections::HashMap<usize, usize>,
+    /// Where the window list was drawn, and the window on each of its rows.
+    winlist_area: Rect,
+    winlist_rows: Vec<usize>,
+    /// The first entry the list shows now.
+    winlist_first: Option<usize>,
+    /// First entry of the window list after turning the wheel on it, valid
+    /// while the window with this id is shown.
+    winlist_top: Option<(String, usize)>,
     highlight_nicks: HashSet<String>,
     /// Quake-style console animation state.
     console_anim: ConsoleAnim,
@@ -325,6 +329,8 @@ async fn main() -> anyhow::Result<()> {
 
     info!(version = env!("CARGO_PKG_VERSION"), nickname = %config.global.nickname, "nirc-rs starting");
 
+    let host = tui::host::Host::detect();
+    info!(host = host.name(), "running in");
     let mut tui = Tui::init()?;
     let palette = NaimPalette::default();
     let theme = Theme::from_palette(&palette);
@@ -345,7 +351,10 @@ async fn main() -> anyhow::Result<()> {
         config: config.clone(),
         active_tab_idx: 0,
         connected_protocols: Vec::new(),
-        scroll_offsets: std::collections::HashMap::new(),
+        winlist_area: Rect::ZERO,
+        winlist_rows: Vec::new(),
+        winlist_first: None,
+        winlist_top: None,
         highlight_nicks: { let mut s = HashSet::new(); s.insert(config.global.nickname.clone()); s },
         console_anim: ConsoleAnim::Hidden,
         console_scroll: 0,
@@ -547,6 +556,7 @@ async fn main() -> anyhow::Result<()> {
         // Tick the console animation each frame.
         ctx.console_anim = ctx.console_anim.tick(dt);
 
+        tui.set_mouse(ctx.config.appearance.mouse)?;
         if std::mem::take(&mut ctx.force_redraw) {
             let _ = tui.clear();
         }
@@ -639,12 +649,16 @@ async fn main() -> anyhow::Result<()> {
             }
 
             // ── Chat area ──────────────────────────────────────────────────
+            let chat_area = Rect::new(0, chat_top, width, chat_height);
             if let Some(tab) = ctx.app.tab_at(ctx.active_tab_idx) {
-                let scroll = ctx.scroll_offsets.get(&ctx.active_tab_idx).copied().unwrap_or(0);
+                let mut scroll = tab.scroll;
                 let messages = tab.visible_messages(ctx.config.appearance.max_scrollback);
-                let chat_view = ChatView::new(messages, &ctx.theme, &ctx.highlight_nicks, scroll)
+                let view = |scroll| ChatView::new(messages, &ctx.theme, &ctx.highlight_nicks, scroll)
                     .timestamps(ctx.config.appearance.show_timestamps);
-                chat_view.render(Rect::new(0, chat_top, width, chat_height), buf);
+                // Stop at the oldest message.
+                if scroll > 0 { scroll = scroll.min(view(0).max_scroll(chat_area)); }
+                view(scroll).render(chat_area, buf);
+                ctx.app.active_tab_mut().scroll = scroll;
             }
 
             // ── Window list (overlaid on right side of chat area) ─────────
@@ -669,6 +683,8 @@ async fn main() -> anyhow::Result<()> {
                 _ => 2,                     // Auto/Hidden require 2+ tabs
             };
 
+            ctx.winlist_area = Rect::ZERO;
+            ctx.winlist_rows.clear();
             if wl_visible && ctx.app.tab_count() >= winlist_min_tabs && width > 20 {
                 // Filter to tabs that should appear in the winlist. The
                 // active tab is always included (even if its `is_in_winlist()`
@@ -681,13 +697,11 @@ async fn main() -> anyhow::Result<()> {
                 // `.cloned()` here was the single biggest CPU hog on long-
                 // running sessions, easily eating 50% CPU at 12.5 fps once
                 // each tab had thousands of messages.
-                let entries: Vec<WinlistEntry<'_>> = (0..ctx.app.tab_count())
-                    .filter_map(|i| ctx.app.tab_at(i))
-                    .filter(|t| {
-                        t.is_in_winlist() || t.id == active_id
-                    })
-                    .map(WinlistEntry::from_tab)
-                    .collect();
+                let (listed, entries): (Vec<usize>, Vec<WinlistEntry<'_>>) = (0..ctx.app.tab_count())
+                    .filter_map(|i| ctx.app.tab_at(i).map(|t| (i, t)))
+                    .filter(|(_, t)| t.is_in_winlist() || t.id == active_id)
+                    .map(|(i, t)| (i, WinlistEntry::from_tab(t)))
+                    .unzip();
                 if !entries.is_empty() {
                     // Find the active tab's index in the FILTERED list.
                     // The WinlistWidget highlights `active_idx` — passing the
@@ -700,8 +714,16 @@ async fn main() -> anyhow::Result<()> {
                     let conn_name = ctx.connected_protocols.first()
                         .map(|p| p.label()).unwrap_or("nirc");
                     let winlist = WinlistWidget::new(&entries, filtered_active, &ctx.palette,
-                        winlistchars, winlistheight, conn_name);
-                    winlist.render(Rect::new(0, chat_top, width, chat_height), buf);
+                        winlistchars, winlistheight, conn_name)
+                        .top_entry(ctx.winlist_top.as_ref().filter(|(id, _)| *id == active_id).map(|(_, top)| *top));
+                    if let Some((covered, shown)) = winlist.layout(chat_area) {
+                        // The wheel cannot go past the ends of the list.
+                        if let Some((_, top)) = &mut ctx.winlist_top { *top = shown.start; }
+                        ctx.winlist_area = covered;
+                        ctx.winlist_first = Some(shown.start);
+                        ctx.winlist_rows.extend_from_slice(&listed[shown]);
+                    }
+                    winlist.render(chat_area, buf);
                 }
             }
 
@@ -919,7 +941,7 @@ async fn main() -> anyhow::Result<()> {
                         let expanded = expanded.strip_prefix('/').filter(|_| expanded.starts_with("//")).map(str::to_owned).unwrap_or(expanded);
                         if refuse_status_text(&mut ctx.app) { continue; }
                         // User typed input — release scroll lock on the active tab.
-                        ctx.scroll_offsets.insert(ctx.active_tab_idx, 0);
+                        ctx.app.active_tab_mut().scroll = 0;
                         // Bump the active tab's last-activity timestamp so Ctrl-N
                         // priority ordering treats a tab the user is actively
                         // sending into as "conversed" even before the echo round-trips.
@@ -1019,7 +1041,6 @@ async fn main() -> anyhow::Result<()> {
                             ctx.prev_tab_idx = ctx.active_tab_idx;
                             ctx.app.switch_tab(prev);
                             ctx.active_tab_idx = prev;
-                            ctx.scroll_offsets.insert(prev, 0);
                         }
                     }
                     InputAction::ToggleMenu => {
@@ -1045,21 +1066,10 @@ async fn main() -> anyhow::Result<()> {
                             ctx.app.complete_word();
                         }
                     }
-                    InputAction::ScrollUp => {
-                        // Scrolling up engages scroll lock (offset increases).
-                        *ctx.scroll_offsets.entry(ctx.active_tab_idx).or_insert(0) += 10;
-                    }
+                    InputAction::ScrollUp => ctx.app.active_tab_mut().scroll += 10,
                     InputAction::ScrollDown => {
-                        // Scrolling down decreases offset; reaching 0 releases the lock.
-                        let e = ctx.scroll_offsets.entry(ctx.active_tab_idx).or_insert(0);
-                        *e = e.saturating_sub(10);
-                        // If we've scrolled back to the bottom, also clear the
-                        // highlight scroll-lock — the user has "caught up".
-                        if *e == 0 {
-                            if let Some(tab) = ctx.app.tab_at_mut(ctx.active_tab_idx) {
-                                tab.set_highlight_locked(false);
-                            }
-                        }
+                        let tab = ctx.app.active_tab_mut();
+                        tab.scroll = tab.scroll.saturating_sub(10);
                     }
                     InputAction::PrevBuffer => {
                         let prev = ctx.app.prev_tab_by_priority(ctx.active_tab_idx);
@@ -1083,7 +1093,7 @@ async fn main() -> anyhow::Result<()> {
                             if let Some(_tab) = ctx.app.tab_at(ctx.active_tab_idx) {
                                 let total = ctx.app.tab_message_count(ctx.active_tab_idx);
                                 let offset = total.saturating_sub(msg_idx);
-                                ctx.scroll_offsets.insert(ctx.active_tab_idx, offset);
+                                ctx.app.active_tab_mut().scroll = offset;
                             }
                             ctx.highlight_cycle_idx = (ctx.highlight_cycle_idx + 1) % ctx.highlight_senders.len();
                         }
@@ -1094,15 +1104,41 @@ async fn main() -> anyhow::Result<()> {
                     }
                     InputAction::ScrollToBottom => {
                         // Ins key: scroll to bottom (release scroll lock).
-                        ctx.scroll_offsets.insert(ctx.active_tab_idx, 0);
-                        // Also clear highlight scroll-lock — user caught up.
-                        if let Some(tab) = ctx.app.tab_at_mut(ctx.active_tab_idx) {
-                            tab.set_highlight_locked(false);
-                        }
+                        ctx.app.active_tab_mut().scroll = 0;
                     }
                 }
             }
             Some(TuiEvent::Resize) => {}
+            // The menu and the console lie over the windows.
+            Some(TuiEvent::Click(..)) if ctx.menubar.active => ctx.menubar.close(),
+            Some(TuiEvent::Wheel { .. }) if ctx.menubar.active => {}
+            Some(TuiEvent::Wheel { up, .. }) if ctx.console_anim.is_visible() => {
+                ctx.console_scroll = if up { (ctx.console_scroll + 3).min(console_buffer.len()) } else { ctx.console_scroll.saturating_sub(3) };
+            }
+            Some(TuiEvent::Click(..)) if ctx.console_anim.is_visible() => {}
+            Some(TuiEvent::Click(x, y)) => {
+                // The first row of the list is its header.
+                if ctx.winlist_area.contains((x, y).into()) && y > ctx.winlist_area.y {
+                    if let Some(&idx) = ctx.winlist_rows.get((y - ctx.winlist_area.y - 1) as usize) {
+                        // Leave the list as it is, so that the next name
+                        // stays where the pointer is.
+                        let top = ctx.app.tab_at(idx).map(|t| t.id.clone()).zip(ctx.winlist_first);
+                        show_window(&mut ctx, idx);
+                        ctx.winlist_top = top;
+                    }
+                }
+            }
+            Some(TuiEvent::Wheel { up, at }) if ctx.winlist_area.contains(at.into()) => {
+                if let Some(first) = ctx.winlist_first {
+                    let top = if up { first.saturating_sub(3) } else { first + 3 };
+                    ctx.winlist_top = Some((ctx.app.active_tab().id.clone(), top));
+                    bump_winlist(&mut ctx.winlist_show_time, &ctx.winlist_vis);
+                }
+            }
+            Some(TuiEvent::Wheel { up, .. }) => {
+                let tab = ctx.app.active_tab_mut();
+                tab.scroll = if up { tab.scroll + 3 } else { tab.scroll.saturating_sub(3) };
+            }
             Some(TuiEvent::Paste(text)) => {
                 // Lines stay apart; Enter sends them one by one.
                 let text = text.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "    ");
@@ -1306,27 +1342,7 @@ async fn main() -> anyhow::Result<()> {
                                     }
                                     // per-channel logging.
                                     logger.log(&msg, &ctx.irc_server_hint);
-                                    // Check if the destination tab is highlight-locked
-                                    // BEFORE route_message, so we can detect new messages
-                                    // arriving on a frozen tab and increment its scroll
-                                    // offset to keep the highlight visible.
-                                    let (dest_protocol, dest_target) = ctx.app.window_for(&msg);
-                                    let locked = ctx.app.find_tab(dest_protocol, &dest_target)
-                                        .filter(|&idx| ctx.app.tab_at(idx).is_some_and(|t| t.is_highlight_locked()));
                                     ctx.app.route_message(msg);
-                                    // If the tab was highlight-locked (frozen at a
-                                    // highlight line) and this new message went to the
-                                    // same tab, increment the scroll offset so the view
-                                    // stays frozen at the highlight instead of advancing.
-                                    // This is what "pauses the buffer" means: new messages
-                                    // pile up below the visible window, and the user must
-                                    // press PgDn or switch to the tab to catch up.
-                                    if let Some(idx) = locked {
-                                        *ctx.scroll_offsets.entry(idx).or_insert(0) += 1;
-                                    }
-                                    // Do NOT reset scroll_offsets here — if the user has
-                                    // scrolled up, new messages should NOT auto-scroll the view.
-                                    // The lock is released only by user input (PgDn or typing).
                                 }
                                 HookResult::Consume => { debug!("Message consumed by plugin"); }
                                 HookResult::Modified(modified) => {
@@ -1440,7 +1456,6 @@ async fn main() -> anyhow::Result<()> {
                                         ctx.prev_tab_idx = ctx.active_tab_idx;
                                         ctx.app.switch_tab(idx);
                                         ctx.active_tab_idx = idx;
-                                        ctx.scroll_offsets.insert(idx, 0);
                                     }
                                 }
                                 _ => {
@@ -1485,8 +1500,6 @@ async fn main() -> anyhow::Result<()> {
     if !ctx.connected_protocols.is_empty() {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     }
-    // Reset terminal title on exit.
-    set_terminal_title("nirc");
 
     // flush log files on shutdown.
     logger.flush();
@@ -1644,7 +1657,7 @@ async fn handle_user_command(
     match cmd {
         Command::Clear => {
             ctx.app.clear_active_tab();
-            ctx.scroll_offsets.insert(ctx.active_tab_idx, 0);
+            ctx.app.active_tab_mut().scroll = 0;
         }
         Command::ClearAll => {
             // Clear every tab's messages. We iterate by index since
@@ -1653,11 +1666,10 @@ async fn handle_user_command(
             for i in 0..count {
                 ctx.app.clear_tab_at(i);
             }
-            ctx.scroll_offsets.clear();
         }
         Command::Version | Command::Info => {
-            let ver = concat!("nirc-rs v", env!("CARGO_PKG_VERSION"));
-            let msg = ChatMessage::notice(ProtocolType::Irc, "Status", ver);
+            let ver = format!("nirc-rs v{}, running in {}", env!("CARGO_PKG_VERSION"), tui::host::Host::detect().name());
+            let msg = ChatMessage::notice(ProtocolType::Irc, "Status", &ver);
             ctx.app.route_message(msg);
         }
         Command::Help => {
@@ -1742,6 +1754,8 @@ async fn handle_user_command(
                 "      Ctrl-A=next active, Ctrl-Z=highlight cycle,\n",
                 "      F1=menu, F4=winlist,\n",
                 "      PgUp/PgDn=scroll (locks when scrolled up),\n",
+                "Mouse: wheel=scroll, click a name in the window list to show it.\n",
+                "      Shift+drag selects text; /set mouse off gives the mouse back.\n",
                 "      Up/Down=command history, Tab=complete/next window.\n",
                 "\n",
                 "Colours: IRC and ANSI colour codes are shown on every protocol.\n",
@@ -1794,7 +1808,11 @@ async fn handle_user_command(
                 "  /video <url>               Launch video in OS default player\n",
                 "  /image <url>               Open an image in the desktop viewer\n",
             );
-            let msg = ChatMessage::notice(ProtocolType::Irc, "Status", help_text);
+            let help_text = match tui::host::Host::detect().key_note() {
+                Some(note) => format!("{help_text}\nKeys here: {note}\n"),
+                None => help_text.to_owned(),
+            };
+            let msg = ChatMessage::notice(ProtocolType::Irc, "Status", &help_text);
             ctx.app.route_message(msg);
         }
         #[cfg(feature = "discord")]
@@ -1915,7 +1933,6 @@ async fn handle_user_command(
                         ctx.prev_tab_idx = ctx.active_tab_idx;
                         ctx.app.switch_tab(idx);
                         ctx.active_tab_idx = idx;
-                        ctx.scroll_offsets.insert(idx, 0);
                     }
                     let msg = ChatMessage::notice(*protocol, target,
                         "No file specified. Usage: /xfer <protocol> <user> <filepath>\n\
@@ -1944,7 +1961,6 @@ async fn handle_user_command(
                 ctx.prev_tab_idx = ctx.active_tab_idx;
                 ctx.app.switch_tab(idx);
                 ctx.active_tab_idx = idx;
-                ctx.scroll_offsets.insert(idx, 0);
             }
             // If there's a message body, echo it locally and send to dispatcher.
             if let Some(msg_body) = body {
@@ -1994,7 +2010,6 @@ async fn handle_user_command(
                             ctx.prev_tab_idx = ctx.active_tab_idx;
                             ctx.app.switch_tab(i);
                             ctx.active_tab_idx = i;
-                            ctx.scroll_offsets.insert(i, 0);
                             bump_winlist(&mut ctx.winlist_show_time, &ctx.winlist_vis);
                             break;
                         }
@@ -2011,7 +2026,6 @@ async fn handle_user_command(
                 ctx.prev_tab_idx = ctx.active_tab_idx;
                 ctx.app.switch_tab(prev);
                 ctx.active_tab_idx = prev;
-                ctx.scroll_offsets.insert(prev, 0);
             }
         }
         Command::Winlist { visibility } => {
@@ -2140,6 +2154,7 @@ async fn handle_user_command(
         }
         Command::Set { name, value } => {
             ctx.var_store.set_var(name, value);
+            if name == "mouse" { ctx.config.appearance.mouse = !matches!(value.as_str(), "off" | "0" | "no" | "false"); }
             let msg = if value.is_empty() {
                 ChatMessage::notice(ProtocolType::Irc, "Status", &format!("Cleared variable: {}", name))
             } else {
@@ -2257,7 +2272,6 @@ async fn handle_user_command(
                         ctx.prev_tab_idx = ctx.active_tab_idx;
                         ctx.app.switch_tab(idx);
                         ctx.active_tab_idx = idx;
-                        ctx.scroll_offsets.insert(idx, 0);
                         bump_winlist(&mut ctx.winlist_show_time, &ctx.winlist_vis);
                     } else {
                         let msg = ChatMessage::error(ProtocolType::Irc, "Status",
@@ -2570,7 +2584,7 @@ async fn handle_user_command(
             };
             let tab_target = tab_id.split_once(':').map(|(_, t)| t).unwrap_or(&tab_id);
             // Release scroll lock + bump activity, same as SendMessage path.
-            ctx.scroll_offsets.insert(ctx.active_tab_idx, 0);
+            ctx.app.active_tab_mut().scroll = 0;
             ctx.app.active_tab_mut().note_user_activity();
             let echo = ChatMessage::action(tab_protocol, tab_target, &nickname, body, true);
             ctx.app.route_message(echo.clone());
@@ -2702,7 +2716,6 @@ fn show_window(ctx: &mut AppContext, idx: usize) {
     ctx.prev_tab_idx = ctx.active_tab_idx;
     ctx.app.switch_tab(idx);
     ctx.active_tab_idx = idx;
-    ctx.scroll_offsets.insert(idx, 0);
     bump_winlist(&mut ctx.winlist_show_time, &ctx.winlist_vis);
 }
 
@@ -2712,7 +2725,6 @@ fn close_window(ctx: &mut AppContext, idx: usize) -> bool {
     let closed = ctx.app.close_or_hide_tab(idx);
     if closed {
         let moved = |i: usize| if i > idx { i - 1 } else { i };
-        ctx.scroll_offsets = ctx.scroll_offsets.drain().filter(|(i, _)| *i != idx).map(|(i, v)| (moved(i), v)).collect();
         ctx.prev_tab_idx = moved(ctx.prev_tab_idx).min(ctx.app.tab_count() - 1);
     }
     ctx.active_tab_idx = ctx.app.active_tab_index();

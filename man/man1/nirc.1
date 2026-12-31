@@ -1,7 +1,7 @@
 .\" nirc-rs
 .\" Copyright (C) 2025-2026 Jeremy Anderson
 .\" SPDX-License-Identifier: GPL-3.0-or-later
-.TH NIRC 1 "2026-12-30" "nirc-rs 0.14.0" "User Commands"
+.TH NIRC 1 "2026-12-30" "nirc-rs 0.15.0" "User Commands"
 .SH NAME
 nirc-rs \- multi-protocol terminal chat client (IRC, Matrix, ADC/DC++, Discord, Stoat, DCTS)
 .SH SYNOPSIS
@@ -52,6 +52,11 @@ Complete a nick or command; on an empty line, next or previous window.
 .TP
 .B Home ", " End
 Previous / next window.
+.TP
+.B Mouse
+The wheel scrolls the window or the window list; a click on a name in the
+list shows that window. Shift+drag selects text. \fB/set mouse off\fR leaves
+the mouse to the terminal.
 .TP
 .B Ctrl\-N
 Next active window (newest message first, then the busiest); when all are
