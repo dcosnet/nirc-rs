@@ -548,6 +548,9 @@ async fn main() -> anyhow::Result<()> {
     let mut last_tick = std::time::Instant::now();
     let mut last_work = std::time::Instant::now();
     let host_exact_colors = tui::host::Host::detect().exact_colors();
+    if let Some(note) = tui::host::Host::detect().color_note() {
+        ctx.app.route_message(ChatMessage::notice(ProtocolType::Irc, "Status", &note));
+    }
 
     loop {
         // Compute dt for console animation.

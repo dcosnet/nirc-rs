@@ -1,4 +1,4 @@
-# nirc-rs 0.16.0 — six chat networks, one naim-style terminal
+# nirc-rs 0.17.0 — six chat networks, one naim-style terminal
 
 *Jeremy Anderson · dcos.net · GPL-3.0-or-later*
 
@@ -7,6 +7,12 @@ one input line at the bottom, a window list down the side, and keys that
 never make you reach for a mouse. nirc-rs keeps that layout and puts
 today's networks behind it — IRC, Matrix, ADC/DC++, Discord, Stoat and DCTS —
 in a single Rust binary with no browser engine and no JavaScript runtime.
+
+## 0.17.0: all the colours in tmux
+
+tmux cuts drawings down to 8 colours when it takes the terminal for a plain
+`xterm`. nirc-rs notices this when it starts and shows the setting that gives
+the colours back.
 
 ## 0.16.0: the artist's colours
 

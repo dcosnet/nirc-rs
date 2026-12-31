@@ -4,6 +4,16 @@ This file summarizes the patch batches applied to nirc-rs, newest first.
 
 ---
 
+## 0.17.0 — All the colours in tmux
+
+**Date:** 2026-12-30
+
+- When tmux takes the terminal for one with 8 colours, the `Status` window
+  says so at start and shows how to get all colours: `tmux -T 256,RGB attach`,
+  or a `terminal-features` line in `~/.tmux.conf`.
+
+---
+
 ## 0.16.0 — Exact colours
 
 **Date:** 2026-12-30

@@ -9,7 +9,7 @@ terminal window, laid out the way naim was: a chat area, a one-line status
 bar on top, a one-line input bar below, and a window list on the right. No
 browser engine, no JavaScript runtime.
 
-**Version:** 0.16.0
+**Version:** 0.17.0
 **License:** GPL-3.0-or-later
 **Author:** Jeremy Anderson — dcos.net
 **Repository:** https://github.com/dcosnet/nirc-rs
@@ -73,6 +73,12 @@ nirc-rs notices when it runs in tmux, ttmux, tuiui, GNU screen or Zellij;
 `/version` shows which. The mouse works in all of them without settings
 there. `/help` names the keys the
 multiplexer keeps for itself, such as `Ctrl-B` in tmux.
+
+If drawings show only 8 colours in tmux, tmux takes your terminal for a plain
+`xterm`. nirc-rs says so in the `Status` window when it starts. Reattach with
+`tmux -T 256,RGB attach`, or put this in `~/.tmux.conf`:
+
+    set -as terminal-features ',xterm:256:RGB'
 
 Everything that belongs to no conversation (server messages, errors, command
 output, notices from services) goes to the one `Status` window. With several

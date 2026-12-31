@@ -76,6 +76,21 @@ impl Host {
         }
     }
 
+    /// How to get the colours back when tmux takes the terminal for one with
+    /// only 8, which spoils every drawing.
+    pub fn color_note(self) -> Option<String> {
+        if self != Self::Tmux { return None; }
+        let run = |cmd: &str, args: &[&str]| {
+            let out = std::process::Command::new(cmd).args(args).stderr(std::process::Stdio::null()).output().ok()?;
+            String::from_utf8(out.stdout).ok()
+        };
+        // The older way to switch colours on; the features do not show it.
+        let overrides = run("tmux", &["show-options", "-sv", "terminal-overrides"])?;
+        if [":Tc", ":RGB", ":colors="].iter().any(|o| overrides.contains(o)) { return None; }
+        let client = run("tmux", &["display-message", "-p", "#{client_termname} #{client_termfeatures}"])?;
+        color_note(&client, |term| run("tput", &["-T", term, "colors"])?.trim().parse().ok())
+    }
+
     /// Which of our keys the multiplexer keeps for itself.
     pub fn key_note(self) -> Option<String> {
         match self {
@@ -97,6 +112,26 @@ impl Host {
             Self::Terminal | Self::Tuiui => None,
         }
     }
+}
+
+/// `client`: the terminal's name and features as tmux has them. `colors`: how
+/// many colours the terminal database gives a name.
+fn color_note(client: &str, colors: impl Fn(&str) -> Option<u32>) -> Option<String> {
+    let (term, features) = client.trim().split_once(' ').unwrap_or((client.trim(), ""));
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_.+".contains(c);
+    if term.is_empty() || term.starts_with('-') || !term.chars().all(plain) { return None; }
+    if features.split(',').any(|f| matches!(f, "256" | "RGB")) || colors(term)? >= 256 { return None; }
+    // The text console has no more to give.
+    if term == "linux" || term.starts_with("vt") { return None; }
+    // Short lines: the window list covers the right edge.
+    Some(format!(
+        "tmux takes your terminal ({term}) for one\n\
+         with 8 colours, so drawings lose most of theirs.\n\
+         For now, detach and reattach with:\n\
+         tmux -T 256,RGB attach\n\
+         For good, put this in ~/.tmux.conf:\n\
+         set -as terminal-features ',{term}:256:RGB'"
+    ))
 }
 
 /// Names of the parent processes, nearest first.
@@ -141,6 +176,22 @@ mod tests {
         assert!(!ok(Host::Terminal, "xterm-256color", ""));
         assert!(!ok(Host::Terminal, "linux", "truecolor"), "text console");
         assert!(ok(Host::Tmux, "tmux-256color", "") && !ok(Host::Screen, "screen", "truecolor"));
+    }
+
+    #[test]
+    fn tmux_with_8_colors_is_pointed_out() {
+        let db = |t: &str| match t { "xterm" | "screen" | "linux" => Some(8), "xterm-256color" => Some(256), _ => None };
+        let note = |c: &str| color_note(c, db);
+        assert!(note("xterm bpaste,focus,title\n").unwrap().contains("',xterm:256:RGB'"));
+        assert!(note("screen ").is_some() && note("screen").is_some());
+        assert_eq!(note("xterm 256,bpaste,RGB"), None, "switched on");
+        assert_eq!(note("xterm-256color bpaste"), None);
+        assert_eq!(note("linux bpaste"), None, "has only 16");
+        assert_eq!(note("unknown bpaste"), None);
+        for odd in ["", " ", "-T x", "a;b x", "a'b x"] {
+            assert_eq!(color_note(odd, |_| Some(8)), None, "{odd}");
+        }
+        assert_eq!(Host::Terminal.color_note(), None);
     }
 
     #[test]
