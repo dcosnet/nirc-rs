@@ -1,6 +1,6 @@
 [package]
 name = "nirc-rs"
-version = "0.18.1"
+version = "0.18.2"
 edition = "2021"
 description = "multi-protocol terminal chat client"
 license = "GPL-3.0-or-later"

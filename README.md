@@ -9,7 +9,7 @@ terminal window, laid out the way naim was: a chat area, a one-line status
 bar on top, a one-line input bar below, and a window list on the right. No
 browser engine, no JavaScript runtime.
 
-**Version:** 0.18.1
+**Version:** 0.18.2
 **License:** GPL-3.0-or-later
 **Author:** Jeremy Anderson — dcos.net
 **Repository:** https://github.com/dcosnet/nirc-rs

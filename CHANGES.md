@@ -4,6 +4,18 @@ This file summarizes the patch batches applied to nirc-rs, newest first.
 
 ---
 
+## 0.18.2 — Scrolling by lines
+
+**Date:** 2027-01-01
+
+- `PgUp` and `PgDn` scroll one page of lines; they moved by ten messages, which
+  did nothing in a window with a few long ones, after `/help` for example.
+- Every line can be reached, also the first lines of a message taller than the
+  window.
+- The mouse wheel scrolls three lines at a time.
+
+---
+
 ## 0.18.1 — Large pastes, ASCII art mode
 
 **Date:** 2026-12-31

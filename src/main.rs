@@ -77,6 +77,8 @@ struct AppContext {
     console_anim: ConsoleAnim,
     /// Console scroll offset (lines from the bottom of the ring buffer).
     console_scroll: usize,
+    /// Rows of the chat area, as last drawn: one page for PgUp/PgDn.
+    chat_rows: u16,
     winlist_vis: WinlistVis,
     winlist_show_time: Option<std::time::Instant>,
     prev_tab_idx: usize,
@@ -407,6 +409,7 @@ async fn main() -> anyhow::Result<()> {
         highlight_nicks: { let mut s = HashSet::new(); s.insert(config.global.nickname.clone()); s },
         console_anim: ConsoleAnim::Hidden,
         console_scroll: 0,
+        chat_rows: 0,
         winlist_vis: WinlistVis::Visible,
         winlist_show_time: Some(std::time::Instant::now()),
         prev_tab_idx: 0,
@@ -712,7 +715,8 @@ async fn main() -> anyhow::Result<()> {
             // ── Chat area ──────────────────────────────────────────────────
             let chat_area = Rect::new(0, chat_top, width, chat_height);
             if let Some(tab) = ctx.app.tab_at(ctx.active_tab_idx) {
-                let mut scroll = tab.scroll;
+                let at = (tab.scroll, tab.scroll_rows);
+                let by = tab.scroll_by;
                 let messages = tab.visible_messages(ctx.config.appearance.max_scrollback);
                 let colors = core::format::ColorMode {
                     exact: match ctx.config.appearance.colors.as_str() {
@@ -726,14 +730,17 @@ async fn main() -> anyhow::Result<()> {
                         _ => None,
                     },
                 };
-                let view = |scroll| ChatView::new(messages, &ctx.theme, &ctx.highlight_nicks, scroll)
+                let view = |at: (usize, usize)| ChatView::new(messages, &ctx.theme, &ctx.highlight_nicks, at.0)
+                    .rows_below(at.1)
                     .timestamps(ctx.config.appearance.show_timestamps)
                     .colors(colors)
                     .found(ctx.search.as_ref().map(|(_, id)| id.as_str()));
                 // Stop at the oldest message.
-                if scroll > 0 { scroll = scroll.min(view(0).max_scroll(chat_area)); }
-                view(scroll).render(chat_area, buf);
-                ctx.app.active_tab_mut().scroll = scroll;
+                let at = if at == (0, 0) && by <= 0 { at } else { view(at).scrolled(chat_area, by) };
+                view(at).render(chat_area, buf);
+                let tab = ctx.app.active_tab_mut();
+                (tab.scroll, tab.scroll_rows, tab.scroll_by) = (at.0, at.1, 0);
+                ctx.chat_rows = chat_area.height;
             }
 
             // ── Window list (overlaid on right side of chat area) ─────────
@@ -1049,7 +1056,7 @@ async fn main() -> anyhow::Result<()> {
                         let expanded = expanded.strip_prefix('/').filter(|_| !art && expanded.starts_with("//")).map(str::to_owned).unwrap_or(expanded);
                         if refuse_status_text(&mut ctx.app) { continue; }
                         // User typed input — release scroll lock on the active tab.
-                        ctx.app.active_tab_mut().scroll = 0;
+                        ctx.app.active_tab_mut().scroll_to(0);
                         // Bump the active tab's last-activity timestamp so Ctrl-N
                         // priority ordering treats a tab the user is actively
                         // sending into as "conversed" even before the echo round-trips.
@@ -1190,11 +1197,9 @@ async fn main() -> anyhow::Result<()> {
                             ctx.app.complete_word();
                         }
                     }
-                    InputAction::ScrollUp => ctx.app.active_tab_mut().scroll += 10,
-                    InputAction::ScrollDown => {
-                        let tab = ctx.app.active_tab_mut();
-                        tab.scroll = tab.scroll.saturating_sub(10);
-                    }
+                    // A page, less two rows to read on from.
+                    InputAction::ScrollUp => ctx.app.active_tab_mut().scroll_by += ctx.chat_rows.saturating_sub(2).max(1) as isize,
+                    InputAction::ScrollDown => ctx.app.active_tab_mut().scroll_by -= ctx.chat_rows.saturating_sub(2).max(1) as isize,
                     InputAction::PrevBuffer => {
                         let prev = ctx.app.prev_tab_by_priority(ctx.active_tab_idx);
                         show_window(&mut ctx, prev);
@@ -1217,7 +1222,7 @@ async fn main() -> anyhow::Result<()> {
                             if let Some(_tab) = ctx.app.tab_at(ctx.active_tab_idx) {
                                 let total = ctx.app.tab_message_count(ctx.active_tab_idx);
                                 let offset = total.saturating_sub(msg_idx);
-                                ctx.app.active_tab_mut().scroll = offset;
+                                ctx.app.active_tab_mut().scroll_to(offset);
                             }
                             ctx.highlight_cycle_idx = (ctx.highlight_cycle_idx + 1) % ctx.highlight_senders.len();
                         }
@@ -1228,7 +1233,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                     InputAction::ScrollToBottom => {
                         // Ins key: scroll to bottom (release scroll lock).
-                        ctx.app.active_tab_mut().scroll = 0;
+                        ctx.app.active_tab_mut().scroll_to(0);
                     }
                 }
             }
@@ -1260,8 +1265,7 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
             Some(TuiEvent::Wheel { up, .. }) => {
-                let tab = ctx.app.active_tab_mut();
-                tab.scroll = if up { tab.scroll + 3 } else { tab.scroll.saturating_sub(3) };
+                ctx.app.active_tab_mut().scroll_by += if up { 3 } else { -3 };
             }
             Some(TuiEvent::Paste(text)) => {
                 // Lines stay apart; Enter sends them one by one.
@@ -1798,7 +1802,7 @@ async fn handle_user_command(
     match cmd {
         Command::Clear => {
             ctx.app.clear_active_tab();
-            ctx.app.active_tab_mut().scroll = 0;
+            ctx.app.active_tab_mut().scroll_to(0);
         }
         Command::ClearAll => {
             // Clear every tab's messages. We iterate by index since
@@ -2195,7 +2199,7 @@ async fn handle_user_command(
                     let id = tab.messages()[i].id.clone();
                     // Leave a few later messages below it.
                     let scroll = (tab.messages().len() - 1 - i).saturating_sub(3);
-                    ctx.app.active_tab_mut().scroll = scroll;
+                    ctx.app.active_tab_mut().scroll_to(scroll);
                     ctx.search = Some((text, id));
                     None
                 }
@@ -2207,7 +2211,7 @@ async fn handle_user_command(
                 let msg = ChatMessage::notice(tab_protocol, &tab_target, &a).on_network(tab_network.as_deref());
                 ctx.app.route_message(msg);
                 // The next search starts at the newest message again.
-                ctx.app.active_tab_mut().scroll = 0;
+                ctx.app.active_tab_mut().scroll_to(0);
             }
         }
         Command::Network { name } => {
@@ -2813,7 +2817,7 @@ async fn handle_user_command(
             };
             let tab_target = tab_id.split_once(':').map(|(_, t)| t).unwrap_or(&tab_id);
             // Release scroll lock + bump activity, same as SendMessage path.
-            ctx.app.active_tab_mut().scroll = 0;
+            ctx.app.active_tab_mut().scroll_to(0);
             ctx.app.active_tab_mut().note_user_activity();
             let echo = ChatMessage::action(tab_protocol, tab_target, &nickname, body, true).on_network(ctx.app.active_tab().network.as_deref());
             ctx.app.route_message(echo.clone());

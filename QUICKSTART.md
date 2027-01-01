@@ -208,7 +208,7 @@ The tab title and status bar update immediately to reflect your new nick.
 
 ### Scrolling
 
-- `PgUp` / `PgDn` — scroll through chat history
+- `PgUp` / `PgDn` — scroll the text of the window, one page at a time
 - `PgUp` locks the view (new messages won't auto-scroll)
 - `Insert` — scroll to the bottom and re-enable auto-scroll
 

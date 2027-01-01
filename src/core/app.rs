@@ -92,6 +92,10 @@ pub struct Tab {
     highlights: usize,
     /// Messages between the end and the lowest one shown; 0 follows new ones.
     pub scroll: usize,
+    /// Rows of that lowest message that are below the window.
+    pub scroll_rows: usize,
+    /// Rows still to scroll, up when positive; applied when the window is drawn.
+    pub scroll_by: isize,
     /// Messages from people that arrived while this window was not shown.
     /// Joins, quits and server notices do not count. Drives Ctrl-N.
     waiting: usize,
@@ -128,7 +132,7 @@ impl Tab {
     pub const MAX_MESSAGES: usize = 10_000;
 
     pub fn new(id: String, title: String, protocol: ProtocolType, is_server: bool) -> Self {
-        Self { id, title, protocol, is_server, network: None, messages: Vec::new(), unread: 0, input: String::new(), input_cursor: 0, last_activity: None, joined: false, hidden: false, cmd_history: VecDeque::new(), history_pos: None, _history_saved_input: None, highlights: 0, scroll: 0, waiting: 0, waiting_seq: 0, members: BTreeSet::new() }
+        Self { id, title, protocol, is_server, network: None, messages: Vec::new(), unread: 0, input: String::new(), input_cursor: 0, last_activity: None, joined: false, hidden: false, cmd_history: VecDeque::new(), history_pos: None, _history_saved_input: None, highlights: 0, scroll: 0, scroll_rows: 0, scroll_by: 0, waiting: 0, waiting_seq: 0, members: BTreeSet::new() }
     }
     pub fn push(&mut self, msg: ChatMessage) {
         if msg.kind != MessageKind::Error { self.unread += 1; }
@@ -143,7 +147,7 @@ impl Tab {
         }
         self.messages.push(msg);
         // Someone reading back keeps the same text in view.
-        if self.scroll > 0 { self.scroll += 1; }
+        if self.scroll > 0 || self.scroll_rows > 0 { self.scroll += 1; }
         // Bound memory + per-frame clone cost. Drain from the front so the
         // most recent `MAX_MESSAGES` are always retained. `drain` on a Vec
         // is O(n) on the *surviving* tail (it memmoves), but we only do
@@ -152,6 +156,12 @@ impl Tab {
             let excess = self.messages.len() - Self::MAX_MESSAGES;
             self.messages.drain(0 .. excess);
         }
+    }
+    /// Show the window with `messages` of them below it; 0 is the end.
+    pub fn scroll_to(&mut self, messages: usize) {
+        self.scroll = messages;
+        self.scroll_rows = 0;
+        self.scroll_by = 0;
     }
     /// Put a message from the server's history where it belongs in time.
     /// False if the window has it already.
@@ -167,7 +177,7 @@ impl Tab {
         // Missed since last time, unless it is the first visit.
         let missed = !msg.is_own && spoken(&msg) && self.messages.iter().any(|m| spoken(m) && m.timestamp < msg.timestamp);
         let at = self.messages.iter().rposition(|m| m.timestamp <= msg.timestamp).map_or(0, |i| i + 1);
-        if self.scroll > 0 && at + self.scroll > self.messages.len() { self.scroll += 1; }
+        if (self.scroll > 0 || self.scroll_rows > 0) && at + self.scroll >= self.messages.len() { self.scroll += 1; }
         self.messages.insert(at, msg);
         if missed { self.unread += 1; }
         if self.messages.len() > Self::MAX_MESSAGES { self.messages.remove(0); }
@@ -208,7 +218,7 @@ impl Tab {
     pub fn record_highlight(&mut self) {
         self.highlights += 1;
     }
-    pub fn clear(&mut self) { self.messages.clear(); self.unread = 0; self.last_activity = None; self.highlights = 0; self.scroll = 0; self.waiting = 0; }
+    pub fn clear(&mut self) { self.messages.clear(); self.unread = 0; self.last_activity = None; self.highlights = 0; self.scroll_to(0); self.waiting = 0; }
     /// Return a reference to this tab's message buffer (for history persistence).
     pub fn messages(&self) -> &[ChatMessage] { &self.messages }
     /// Prepend messages (for loading scrollback from disk).
@@ -612,7 +622,7 @@ impl App {
             // is also released — the view will follow the tail again.
             self.tabs[idx].mark_highlights_seen();
             self.tabs[idx].waiting = 0;
-            self.tabs[idx].scroll = 0;
+            self.tabs[idx].scroll_to(0);
             self.tabs[idx].mark_read();
             self.active_tab = idx;
         }
@@ -642,7 +652,7 @@ impl App {
         if idx < self.active_tab { self.active_tab -= 1; }
         if self.active_tab >= self.tabs.len() { self.active_tab = self.tabs.len() - 1; }
         let shown = &mut self.tabs[self.active_tab];
-        if closing_shown { shown.scroll = 0; }
+        if closing_shown { shown.scroll_to(0); }
         shown.waiting = 0;
         shown.mark_read();
     }

@@ -56,6 +56,8 @@ pub struct ChatView<'a> {
     palette: NaimPalette,
     highlight_nicks: HashSet<String>,
     scroll_offset: usize,
+    /// Rows of the lowest message that are below the window.
+    rows_below: usize,
     /// Draw the `[HH:MM:SS]` column (`appearance.show_timestamps`).
     timestamps: bool,
     colors: ColorMode,
@@ -88,9 +90,16 @@ impl<'a> ChatView<'a> {
             palette: palette.clone(),
             highlight_nicks: highlight_nicks.clone(),
             scroll_offset,
+            rows_below: 0,
             timestamps: true,
             colors: ColorMode::default(),
         }
+    }
+
+    /// Leave out this many rows of the lowest message.
+    pub fn rows_below(mut self, rows: usize) -> Self {
+        self.rows_below = rows;
+        self
     }
 
     /// Show or hide the timestamp column.
@@ -267,18 +276,51 @@ impl<'a> ChatView<'a> {
 }
 
 impl ChatView<'_> {
-    /// The scroll offset at which the oldest message is at the top.
-    pub fn max_scroll(&self, area: Rect) -> usize {
-        let indent = self.ts_width().min(area.width.saturating_sub(1));
-        let width = (area.width - indent) as usize;
-        let mut rows = 0;
-        for (i, msg) in self.messages.iter().enumerate() {
-            let (head, style) = self.head(msg);
-            let head_width: usize = head.iter().map(|(t, _)| t.width()).sum();
-            rows += wrap_text(&Body::new(msg, style, self.colors).text, width.saturating_sub(head_width), width).len();
-            if rows >= area.height as usize { return self.messages.len() - 1 - i; }
+    /// Rows message `i` takes up.
+    fn rows_of(&self, i: usize, width: usize) -> usize {
+        let (head, style) = self.head(&self.messages[i]);
+        let head_width: usize = head.iter().map(|(t, _)| t.width()).sum();
+        wrap_text(&Body::new(&self.messages[i], style, self.colors).text, width.saturating_sub(head_width), width).len().max(1)
+    }
+
+    /// The position `by` rows further up (down when negative), as messages
+    /// below the window and rows of the lowest message below it. Stops at the
+    /// end, and where the first row of the oldest message is at the top.
+    pub fn scrolled(&self, area: Rect, by: isize) -> (usize, usize) {
+        if self.messages.is_empty() || area.width == 0 || area.height == 0 { return (0, 0); }
+        let width = (area.width - self.ts_width().min(area.width - 1)) as usize;
+        let last = self.messages.len() - 1;
+        let mut i = last - self.scroll_offset.min(last);
+        // The window may have become wider since.
+        let mut below = self.rows_below.min(self.rows_of(i, width) - 1);
+        if by >= 0 {
+            below += by as usize;
+            loop {
+                let rows = self.rows_of(i, width);
+                if below < rows { break; }
+                if i == 0 { below = rows - 1; break; }
+                below -= rows;
+                i -= 1;
+            }
+            // Rows from the oldest message on that fill the window.
+            let (mut rows, mut top) = (0, None);
+            for k in 0..=last {
+                rows += self.rows_of(k, width);
+                if rows >= area.height as usize { top = Some((k, rows - area.height as usize)); break; }
+            }
+            let Some((k, rest)) = top else { return (0, 0) };
+            if i < k || (i == k && below > rest) { (i, below) = (k, rest); }
+        } else {
+            let mut left = by.unsigned_abs();
+            while left > below {
+                if i == last { return (0, 0); }
+                left -= below;
+                i += 1;
+                below = self.rows_of(i, width);
+            }
+            below -= left;
         }
-        0
+        (last - i, below)
     }
 }
 
@@ -293,6 +335,7 @@ impl Widget for ChatView<'_> {
         let newest = last - self.scroll_offset.min(last);
         // Newest message at the bottom, going up until the area is full.
         let mut bottom = area.y + area.height;
+        let mut skip = self.rows_below;
         for msg in self.messages[..=newest].iter().rev() {
             if bottom == area.y {
                 break;
@@ -301,7 +344,7 @@ impl Widget for ChatView<'_> {
             let head_width: usize = head.iter().map(|(t, _)| t.width()).sum();
             let body = Body::new(msg, style, self.colors);
             let rows = wrap_text(&body.text, width.saturating_sub(head_width), width);
-            for (k, row) in rows.iter().enumerate().rev() {
+            for (k, row) in rows.iter().enumerate().rev().skip(std::mem::take(&mut skip)) {
                 if bottom == area.y {
                     break;
                 }
@@ -904,9 +947,41 @@ mod markup_tests {
         assert_eq!(parse_hex_color("#FF"), None);      // too short
         assert_eq!(parse_hex_color("#GGGGGG"), None);  // non-hex
     }
-}
 
-// ─── tab bar (kept for coexistence) ───────────────────────
-//
-// This function is retained because `main.rs` currently calls it. When the
-// main loop is migrated to use `WinlistWidget`, this can be removed.
+    #[test]
+    fn every_row_can_be_scrolled_to() {
+        // The middle message is taller than the window.
+        let tall = (0..40).map(|i| format!("tall {i}")).collect::<Vec<_>>().join("\n");
+        let m: Vec<ChatMessage> = ["first", &tall, "last"].iter().map(|b| ChatMessage::notice(ProtocolType::Irc, "x", b)).collect();
+        let area = Rect::new(0, 0, 60, 10);
+        let (palette, nicks) = (NaimPalette::default(), HashSet::new());
+        let view = |at: (usize, usize)| ChatView::with_palette(&m, &palette, &nicks, at.0).rows_below(at.1).timestamps(false);
+        let rows = |at| {
+            let mut buf = Buffer::empty(area);
+            view(at).render(area, &mut buf);
+            (0..area.height).map(|y| (0..area.width).map(|x| buf[(x, y)].symbol().to_owned()).collect::<String>().trim().to_owned()).collect::<Vec<_>>()
+        };
+        let mut at = (0, 0);
+        assert!(rows(at)[9].ends_with("last"));
+        // 42 rows, 10 of them shown.
+        let mut way = vec![at];
+        for _ in 0..32 {
+            let before = rows(at);
+            at = view(at).scrolled(area, 1);
+            assert_eq!(rows(at)[1..], before[..9]);
+            way.push(at);
+        }
+        assert!(rows(at)[0].ends_with("first"));
+        assert_eq!(view(at).scrolled(area, 1), at);
+        assert_eq!(view((0, 0)).scrolled(area, 1000), at);
+        for back in way.iter().rev().skip(1) {
+            at = view(at).scrolled(area, -1);
+            assert_eq!(at, *back);
+        }
+        assert_eq!(view(at).scrolled(area, -5), (0, 0));
+        let top = view((0, 0)).scrolled(area, 32);
+        assert_eq!(view(view(top).scrolled(area, -8)).scrolled(area, 8), top);
+        // Everything fits: nothing to scroll.
+        assert_eq!(view((0, 0)).scrolled(Rect::new(0, 0, 60, 50), 8), (0, 0));
+    }
+}
