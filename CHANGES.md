@@ -4,6 +4,23 @@ This file summarizes the patch batches applied to nirc-rs, newest first.
 
 ---
 
+## 0.18.1 — Large pastes, ASCII art mode
+
+**Date:** 2026-12-31
+
+- A paste of more than 1024 characters no longer blocks the keyboard. In
+  terminals that do not mark pastes (GNU screen, for example) the rest of it and
+  every key after it, Ctrl-C too, stayed unread until more keys were pressed.
+- Such a paste is recognised and put into the input line in one go; its line
+  ends do not send anything.
+- The input line holds 4 KiB, and a notice says when a paste is too long for it.
+- One very long line counts as the number of IRC messages it becomes, so that it
+  cannot flood a channel.
+- `/art`: ASCII art mode, for drawings of any size, with a warning in the corner.
+  Esc stops the sending; `/art 500` waits between the lines.
+
+---
+
 ## 0.18.0 — Several networks, history, search, proxy
 
 **Date:** 2026-12-31

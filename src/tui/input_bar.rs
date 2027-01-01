@@ -366,6 +366,7 @@ pub fn render_input_bar_naim(area: Rect, buf: &mut Buffer, app: &App, palette: &
         .iter()
         .skip(off)
         .take(w)
+        .map(|c| if *c == '\n' { '\u{21b5}' } else { *c })
         .collect();
     let visible_len = visible_chars.chars().count();
 

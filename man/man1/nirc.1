@@ -1,7 +1,7 @@
 .\" nirc-rs
 .\" Copyright (C) 2025-2026 Jeremy Anderson
 .\" SPDX-License-Identifier: GPL-3.0-or-later
-.TH NIRC 1 "2026-12-31" "nirc-rs 0.18.0" "User Commands"
+.TH NIRC 1 "2026-12-31" "nirc-rs 0.18.1" "User Commands"
 .SH NAME
 nirc-rs \- multi-protocol terminal chat client (IRC, Matrix, ADC/DC++, Discord, Stoat, DCTS)
 .SH SYNOPSIS
@@ -121,6 +121,11 @@ names a channel on another network.
 Go to the newest message with this text; without text, to the next older one.
 .B \-all
 lists the matches of all windows.
+.TP
+.BI /art " [on|off|ms]"
+ASCII art mode: pastes have no line limit and keep their spaces, empty lines
+and colour codes. A number is the pause between lines in milliseconds. Esc
+stops the sending.
 .TP
 .BI /newconn " [label] [protocol]"
 New connection context.

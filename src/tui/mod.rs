@@ -21,7 +21,7 @@ pub mod media;
 
 // Re-export all public types for convenience.
 #[allow(unused_imports)]
-pub use foundation::{NaimColor, NaimPalette, NaimStyle, Theme, Tui, TuiEvent, poll_event};
+pub use foundation::{NaimColor, NaimPalette, NaimStyle, Theme, Tui, TuiEvent, EventReader};
 #[allow(unused_imports)]
 pub use winlist::{WinlistEntry, WinlistWidget};
 #[allow(unused_imports)]

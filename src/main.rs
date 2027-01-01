@@ -32,7 +32,7 @@ use crate::logging::{ChannelLogger, LogConfig};
 use crate::plugins::{HookEvent, HookResult, PluginManager};
 use crate::tui::chat_view::ChatView;
 use crate::tui::console::{ConsoleAnim, ConsoleBuffer, ConsoleLayer, ConsoleOverlay};
-use crate::tui::foundation::{NaimPalette, Theme, Tui, TuiEvent, poll_event};
+use crate::tui::foundation::{NaimPalette, Theme, Tui, TuiEvent, EventReader};
 use crate::tui::input_bar::{compile_keybindings, handle_input_key, parse_key_binding, render_input_bar, render_status_bar, render_top_status_bar, truncate_to_width, InputAction, TopBarInfo};
 use crate::tui::menubar::{MenuBarState, render_menubar};
 #[allow(unused_imports)]
@@ -114,6 +114,14 @@ struct AppContext {
     /// Caps per-send line count and applies a sliding-window rate limit.
     /// See `core::throttle` for config and rationale.
     input_throttle: crate::core::throttle::InputThrottle,
+    /// ASCII art mode (`/art`): pastes keep their shape and have no limit.
+    art_mode: bool,
+    /// Pause between the lines of a drawing.
+    art_delay: std::time::Duration,
+    /// What is still to be sent of a drawing.
+    art: ArtQueue,
+    /// When a paste was last too long for the input line.
+    paste_cut: Option<std::time::Instant>,
     /// Cached local IP string for the footer, refreshed every 60 s by the
     /// config-watcher task. `local_ip_str()` costs five syscalls, too many
     /// to repeat on every frame for a value that rarely changes.
@@ -142,6 +150,44 @@ struct AppContext {
     /// startup config and interactive `/connect` + `/join` work was lost
     /// on restart.
     session_state: std::collections::HashMap<(ProtocolType, String), SessionServerState>,
+}
+
+/// The lines of a drawing on their way out.
+#[derive(Default)]
+struct ArtQueue {
+    lines: std::collections::VecDeque<ArtLine>,
+    /// Lines in all, for the display.
+    total: usize,
+    last: Option<std::time::Instant>,
+}
+
+struct ArtLine {
+    /// Window it is echoed in, and what it is sent to.
+    tab_id: String,
+    protocol: ProtocolType,
+    source: String,
+    network: Option<String>,
+    send_to: String,
+    nick: String,
+    body: String,
+}
+
+/// Send what the dispatcher takes right now. Never waits, so that the keys
+/// keep working and Esc can stop it.
+fn send_art(ctx: &mut AppContext, tx: &mpsc::Sender<Command>, logger: &ChannelLogger, plugins: &mut PluginManager) {
+    while !ctx.art.lines.is_empty() {
+        if ctx.art.last.is_some_and(|t| t.elapsed() < ctx.art_delay) { return; }
+        let Ok(slot) = tx.try_reserve() else { return };
+        let Some(line) = ctx.art.lines.pop_front() else { return };
+        ctx.art.last = Some(std::time::Instant::now());
+        let echo = ChatMessage::text(line.protocol, &line.source, &line.nick, &line.body, true).on_network(line.network.as_deref());
+        ctx.app.route_message(echo.clone());
+        if ctx.app.active_tab().id == line.tab_id { ctx.app.active_tab_mut().mark_read(); }
+        logger.log(&echo, echo.network.as_deref().unwrap_or(&ctx.irc_server_hint));
+        plugins.dispatch_hook(&HookEvent::MessageReceived(echo));
+        slot.send(Command::Msg { target: line.send_to, body: line.body });
+    }
+    ctx.art.total = 0;
 }
 
 /// Live per-server session state, used to sync `/save` with what's
@@ -382,6 +428,10 @@ async fn main() -> anyhow::Result<()> {
         last_terminal_title: String::new(),
         last_history_save: std::time::Instant::now(),
         input_throttle: crate::core::throttle::InputThrottle::default(),
+        art_mode: false,
+        art_delay: std::time::Duration::ZERO,
+        art: ArtQueue::default(),
+        paste_cut: None,
         cached_local_ip: local_ip_str(),
         cached_local_ip_at: std::time::Instant::now(),
         session_state: std::collections::HashMap::new(),
@@ -549,6 +599,7 @@ async fn main() -> anyhow::Result<()> {
     // render-path operation (winlist projection, ChatView message slice, IP
     // footnote, etc.) for no visible benefit. If the user enables the
     // console overlay its slide completes in 200 ms either way.
+    let mut reader = EventReader::default();
     let tick_rate = 200u64;
     let mut notification_flash: Option<std::time::Instant> = None;
     let mut last_tick = std::time::Instant::now();
@@ -817,6 +868,19 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
 
+            // ── ASCII art mode: a warning in the corner ──────────────────
+            if ctx.art_mode || !ctx.art.lines.is_empty() {
+                let label = match ctx.art.lines.len() {
+                    0 => " \u{26a0} ASCII ART MODE \u{b7} paste limit off \u{b7} /art off ".to_owned(),
+                    n => format!(" \u{26a0} ASCII ART MODE \u{b7} sending {}/{} \u{b7} Esc stops ", ctx.art.total.saturating_sub(n), ctx.art.total),
+                };
+                let short = " \u{26a0} ASCII ART ".to_owned();
+                let label = if label.chars().count() as u16 <= width { label } else { short };
+                let x = width.saturating_sub(label.chars().count() as u16);
+                buf_set_string(buf, x, status_row, &label,
+                    Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD));
+            }
+
             // ── Input bar (bare, no prompt — naim style) ──────────────────
             let input_area = Rect::new(0, input_row, width, 1);
             render_input_bar(input_area, buf, &ctx.app, &ctx.theme);
@@ -864,10 +928,22 @@ async fn main() -> anyhow::Result<()> {
         }
 
         // Typing or holding a key must not keep messages from arriving.
-        let due = std::time::Duration::from_millis(tick_rate).saturating_sub(last_work.elapsed());
-        let event = if due.is_zero() { Some(TuiEvent::Tick) } else { poll_event(due.as_millis().max(1) as u64)? };
+        let tick = std::time::Duration::from_millis(tick_rate);
+        // A drawing with a short pause between its lines sets the pace.
+        let tick = if ctx.art.lines.is_empty() || ctx.art_delay.is_zero() { tick } else { tick.min(ctx.art_delay) };
+        let due = tick.saturating_sub(last_work.elapsed());
+        let event = if due.is_zero() { Some(TuiEvent::Tick) } else { reader.next(due.as_millis().max(1) as u64)? };
         if matches!(event, Some(TuiEvent::Tick)) { last_work = std::time::Instant::now(); }
         match event {
+            Some(TuiEvent::Key(key)) if key.code == crossterm::event::KeyCode::Esc && !ctx.art.lines.is_empty() => {
+                let left = ctx.art.lines.len();
+                let line = ctx.art.lines.front().map(|l| (l.protocol, l.source.clone(), l.network.clone()));
+                ctx.art = ArtQueue::default();
+                if let Some((protocol, source, network)) = line {
+                    ctx.app.route_message(ChatMessage::notice(protocol, &source,
+                        &format!("Stopped; {left} lines of the drawing were not sent")).on_network(network.as_deref()));
+                }
+            }
             Some(TuiEvent::Key(key)) => {
                 // Menu bar intercepts ALL keys when active.
                 if ctx.menubar.active {
@@ -921,8 +997,10 @@ async fn main() -> anyhow::Result<()> {
                 match action {
                     InputAction::None => {}
                     InputAction::SendMessage(body) => {
+                        // In a drawing a / or $ is only a stroke of it.
+                        let art = ctx.art_mode && body.contains('\n');
                         // Apply /eval / alias / variable expansion before sending.
-                        let expanded = ctx.var_store.eval_full(&body);
+                        let expanded = if art { body.clone() } else { ctx.var_store.eval_full(&body) };
                         let (tab_protocol, tab_id, nickname) = {
                             let tab = ctx.app.active_tab();
                             (tab.protocol, tab.id.clone(), ctx.app.nick().to_owned())
@@ -939,7 +1017,7 @@ async fn main() -> anyhow::Result<()> {
                             ctx.online_since = Some(std::time::Instant::now());
                         }
                         // If expansion produced a slash command, route as command.
-                        if expanded.starts_with('/') {
+                        if !art && expanded.starts_with('/') {
                             // A command is one line, also when it was pasted.
                             let expanded = expanded.replace('\n', " ");
                             if let Some(cmd) = parse_command(&expanded) {
@@ -968,7 +1046,7 @@ async fn main() -> anyhow::Result<()> {
                                 continue;
                             }
                         }
-                        let expanded = expanded.strip_prefix('/').filter(|_| expanded.starts_with("//")).map(str::to_owned).unwrap_or(expanded);
+                        let expanded = expanded.strip_prefix('/').filter(|_| !art && expanded.starts_with("//")).map(str::to_owned).unwrap_or(expanded);
                         if refuse_status_text(&mut ctx.app) { continue; }
                         // User typed input — release scroll lock on the active tab.
                         ctx.app.active_tab_mut().scroll = 0;
@@ -976,6 +1054,18 @@ async fn main() -> anyhow::Result<()> {
                         // priority ordering treats a tab the user is actively
                         // sending into as "conversed" even before the echo round-trips.
                         ctx.app.active_tab_mut().note_user_activity();
+
+                        if art {
+                            let lines = crate::core::throttle::InputThrottle::art_lines(&expanded);
+                            if ctx.art.lines.is_empty() { ctx.art.total = 0; }
+                            ctx.art.total += lines.len();
+                            ctx.art.lines.extend(lines.into_iter().map(|body| ArtLine {
+                                tab_id: tab_id.clone(), protocol: tab_protocol, source: tab_target.to_owned(),
+                                network: tab_network.clone(), send_to: send_to.clone(), nick: nickname.clone(), body,
+                            }));
+                            send_art(&mut ctx, &dispatcher_cmd_tx, &logger, &mut plugin_manager);
+                            continue;
+                        }
 
                         // ── Input throttle + line guard ───────────────────────────
                         // Guards against accidentally spamming a channel with
@@ -987,6 +1077,10 @@ async fn main() -> anyhow::Result<()> {
                         // See `core::throttle` for the full rationale.
                         let lines_to_send =
                             crate::core::throttle::InputThrottle::split_lines(&expanded);
+                        // IRC sends a long line as several messages.
+                        let lines_to_send = if tab_protocol == ProtocolType::Irc {
+                            crate::core::throttle::InputThrottle::cut_lines(lines_to_send, 400)
+                        } else { lines_to_send };
                         if lines_to_send.is_empty() {
                             // Input was empty after trimming (e.g. just whitespace
                             // or a single newline) — silently drop, same as the
@@ -1172,11 +1266,25 @@ async fn main() -> anyhow::Result<()> {
             Some(TuiEvent::Paste(text)) => {
                 // Lines stay apart; Enter sends them one by one.
                 let text = text.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "    ");
-                for c in text.trim_end_matches('\n').chars().filter(|c| *c == '\n' || !c.is_control()) {
-                    ctx.app.insert_char(c);
+                // A drawing keeps its colour codes.
+                let keep = |c: char| !c.is_control() || c == '\n'
+                    || (ctx.art_mode && matches!(c, '\x02' | '\x03' | '\x04' | '\x0f' | '\x11' | '\x16' | '\x1b' | '\x1d' | '\x1e' | '\x1f'));
+                let text: String = text.trim_end_matches('\n').chars().filter(|c| keep(*c)).collect();
+                if ctx.app.insert_text(&text) > 0 {
+                    // Once for each paste, which can arrive in parts.
+                    let again = ctx.paste_cut.is_some_and(|t| t.elapsed().as_secs() < 2);
+                    ctx.paste_cut = Some(std::time::Instant::now());
+                    if !again {
+                        let tab = ctx.app.active_tab();
+                        let (protocol, target, network) = (tab.protocol, tab.target().to_owned(), tab.network.clone());
+                        let note = format!("That paste is too long: only the first {} KiB are in the input line.{}",
+                            ctx.app.input_limit / 1024, if ctx.art_mode { "" } else { " For large ASCII art: /art" });
+                        ctx.app.route_message(ChatMessage::notice(protocol, &target, &note).on_network(network.as_deref()));
+                    }
                 }
             }
             Some(TuiEvent::Tick) => {
+                send_art(&mut ctx, &dispatcher_cmd_tx, &logger, &mut plugin_manager);
                 // Config hot-reload: check if config file changed.
                 while config_reload_rx.try_recv().is_ok() {
                     let new_config = load_config();
@@ -1456,6 +1564,7 @@ async fn main() -> anyhow::Result<()> {
                             ctx.app.remove_network(ProtocolType::Irc, name);
                         }
                         DispatcherEvent::ProtocolDisconnected { protocol, ref reason } => {
+                            ctx.art.lines.retain(|l| l.protocol != protocol);
                             ctx.connected_protocols.retain(|p| *p != protocol);
                             // Remove all session-state entries for this
                             // protocol (a protocol disconnect drops every
@@ -1712,6 +1821,7 @@ async fn handle_user_command(
                 "    /connect <proto> <server>  Connect (TLS auto if port 6697)\n",
                 "    /disconnect [proto|network] Disconnect\n",
                 "    /search [-all] [text]      Find text; again for the next older match\n",
+                "    /art [on|off|ms]           ASCII art mode: paste drawings of any size\n",
                 "    /network [name]            IRC network that Status commands go to\n",
                 "    /server <server> [port]    Switch server\n",
                 "\n",
@@ -2024,6 +2134,33 @@ async fn handle_user_command(
                     }
                 }
             }
+        }
+        Command::Art { arg } => {
+            let on = match arg.as_deref() {
+                None => Some(!ctx.art_mode),
+                Some("on") => Some(true),
+                Some("off") => Some(false),
+                Some(ms) => ms.parse::<u64>().ok().filter(|ms| *ms <= 10_000).map(|ms| {
+                    ctx.art_delay = std::time::Duration::from_millis(ms);
+                    true
+                }),
+            };
+            if arg.is_none() || matches!(arg.as_deref(), Some("on" | "off")) { ctx.art_delay = std::time::Duration::ZERO; }
+            let answer = match on {
+                None => "Usage: /art [on|off|<milliseconds between lines, up to 10000>]".to_owned(),
+                Some(on) => {
+                    ctx.art_mode = on;
+                    ctx.app.input_limit = if on { crate::core::app::ART_LIMIT } else { crate::core::app::INPUT_LIMIT };
+                    if on {
+                        format!("ASCII art mode is on: paste a drawing and press Enter, Esc stops the sending. There is no paste limit{}. \
+                            A server can still disconnect you for sending too much at once; /art 500 waits half a second between lines.",
+                            if ctx.art_delay.is_zero() { String::new() } else { format!(", and {} ms between lines", ctx.art_delay.as_millis()) })
+                    } else { "ASCII art mode is off; pastes are limited again".to_owned() }
+                }
+            };
+            let tab = ctx.app.active_tab();
+            let (protocol, target, network) = (tab.protocol, tab.target().to_owned(), tab.network.clone());
+            ctx.app.route_message(ChatMessage::notice(protocol, &target, &answer).on_network(network.as_deref()));
         }
         Command::Search { all: true, text } if !text.is_empty() => {
             const SHOWN: usize = 50;

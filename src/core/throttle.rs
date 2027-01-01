@@ -188,6 +188,45 @@ impl InputThrottle {
         }
     }
 
+    /// Cut lines longer than `max` bytes, at a space if there is one near.
+    /// A protocol with short messages sends a long line as many of them, and
+    /// that is what has to be counted.
+    pub fn cut_lines(lines: Vec<String>, max: usize) -> Vec<String> {
+        let mut out = Vec::with_capacity(lines.len());
+        for line in lines {
+            let mut rest = line.as_str();
+            while rest.len() > max {
+                let mut end = max;
+                while !rest.is_char_boundary(end) { end -= 1; }
+                let cut = rest[..end].rfind(' ').filter(|i| *i > end / 2).map_or(end, |i| i + 1);
+                out.push(rest[..cut].to_owned());
+                rest = &rest[cut..];
+            }
+            if !rest.is_empty() { out.push(rest.to_owned()); }
+        }
+        out
+    }
+
+    /// The lines of a drawing: every one of them, with their spaces. An empty
+    /// one becomes a space, because an empty message cannot be sent.
+    /// ANSI sequences go, other clients would show them as text; the colour
+    /// codes of IRC stay.
+    pub fn art_lines(body: &str) -> Vec<String> {
+        body.lines().map(|l| {
+            let mut out = String::with_capacity(l.len());
+            let mut c = l.chars().peekable();
+            while let Some(ch) = c.next() {
+                if ch == '\x1b' {
+                    if c.next_if_eq(&'[').is_some() {
+                        for p in c.by_ref() { if ('@'..='~').contains(&p) { break; } }
+                    }
+                } else { out.push(ch); }
+            }
+            let line = out.trim_end();
+            if line.is_empty() { " ".to_owned() } else { line.to_owned() }
+        }).collect()
+    }
+
     /// Split a message body into individual lines suitable for separate
     /// sending. Strips trailing whitespace and skips empty lines (so a
     /// trailing newline doesn't count as a "line").
@@ -207,6 +246,21 @@ mod tests {
 
     fn t0() -> Instant {
         Instant::now()
+    }
+
+    #[test]
+    fn one_giant_line_counts_as_many_messages() {
+        let cut = InputThrottle::cut_lines(vec!["word ".repeat(200), "short".into()], 400);
+        assert_eq!(cut.len(), 4);
+        assert!(cut.iter().all(|l| l.len() <= 400));
+        assert_eq!(cut.concat(), format!("{}short", "word ".repeat(200)));
+        assert_eq!(InputThrottle::cut_lines(vec!["\u{2588}".repeat(300)], 400).concat().chars().count(), 300);
+    }
+
+    #[test]
+    fn a_drawing_keeps_its_shape_and_colours() {
+        assert_eq!(InputThrottle::art_lines("  /\\_/\\\n\n \x034( o.o )  \n\x1b[1;31mred\x1b[0m"),
+            ["  /\\_/\\", " ", " \x034( o.o )", "red"]);
     }
 
     #[test]

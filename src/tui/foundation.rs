@@ -5,12 +5,14 @@
 //! ratatui Styles, plus the Tui terminal wrapper and event polling.
 
 use crossterm::{
-    event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event, KeyEvent, KeyEventKind, MouseButton, MouseEventKind},
+    event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::prelude::*;
+use std::collections::VecDeque;
 use std::io;
+use std::time::{Duration, Instant};
 use tracing::info;
 
 pub type TuiResult<T> = Result<T, io::Error>;
@@ -130,23 +132,158 @@ pub enum TuiEvent {
     Tick,
 }
 
-pub fn poll_event(timeout_ms: u64) -> TuiResult<Option<TuiEvent>> {
-    if event::poll(std::time::Duration::from_millis(timeout_ms))? {
-        match event::read()? {
-            Event::Key(k) if k.kind == KeyEventKind::Release => Ok(None),
-            Event::Key(k) => Ok(Some(TuiEvent::Key(k))),
-            Event::Resize(..) => Ok(Some(TuiEvent::Resize)),
-            Event::Paste(s) => Ok(Some(TuiEvent::Paste(s))),
-            Event::Mouse(m) => Ok(match m.kind {
-                MouseEventKind::Down(MouseButton::Left) => Some(TuiEvent::Click(m.column, m.row)),
-                MouseEventKind::ScrollUp => Some(TuiEvent::Wheel { up: true, at: (m.column, m.row) }),
-                MouseEventKind::ScrollDown => Some(TuiEvent::Wheel { up: false, at: (m.column, m.row) }),
-                _ => None,
-            }),
-            _ => Ok(None),
+fn translate(event: Event) -> Option<TuiEvent> {
+    match event {
+        Event::Key(k) if k.kind == KeyEventKind::Release => None,
+        Event::Key(k) => Some(TuiEvent::Key(k)),
+        Event::Resize(..) => Some(TuiEvent::Resize),
+        Event::Paste(s) => Some(TuiEvent::Paste(s)),
+        Event::Mouse(m) => match m.kind {
+            MouseEventKind::Down(MouseButton::Left) => Some(TuiEvent::Click(m.column, m.row)),
+            MouseEventKind::ScrollUp => Some(TuiEvent::Wheel { up: true, at: (m.column, m.row) }),
+            MouseEventKind::ScrollDown => Some(TuiEvent::Wheel { up: false, at: (m.column, m.row) }),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// This many keys waiting at once were not typed.
+const BURST: usize = 32;
+/// Reading a paste pauses this often, so that the screen stays alive.
+const BURST_SLICE: Duration = Duration::from_millis(100);
+/// What follows a paste this closely belongs to it.
+const BURST_GAP: Duration = Duration::from_millis(150);
+
+/// Reads the terminal. Not every terminal marks a paste (GNU screen does not
+/// by default); it then arrives as one key after the other. All that is
+/// waiting is read in one go, and a long run of text becomes one `Paste`:
+/// drawing the screen for each of its characters would keep the client busy
+/// for minutes, with Ctrl-C waiting behind them.
+#[derive(Default)]
+pub struct EventReader {
+    ready: VecDeque<TuiEvent>,
+    /// Control keys at the end of a slice; what follows tells what they are.
+    held: Vec<KeyEvent>,
+    /// The end of the last slice of a paste.
+    pasted: Option<Instant>,
+    /// Line ends left out at the end of that slice.
+    line_ends: usize,
+}
+
+impl EventReader {
+    pub fn next(&mut self, timeout_ms: u64) -> TuiResult<Option<TuiEvent>> {
+        if let Some(e) = self.ready.pop_front() { return Ok(Some(e)); }
+        if self.held.is_empty() && !event::poll(Duration::from_millis(timeout_ms))? {
+            return Ok(Some(TuiEvent::Tick));
         }
-    } else {
-        Ok(Some(TuiEvent::Tick))
+        let start = Instant::now();
+        let pasting = self.pasted.is_some_and(|t| t.elapsed() < BURST_GAP);
+        let mut keys = std::mem::take(&mut self.held);
+        let mut after = None;
+        let mut more = false;
+        while event::poll(if pasting || keys.len() >= BURST { Duration::from_millis(5) } else { Duration::from_millis(1) })? {
+            match event::read()? {
+                Event::Key(k) if k.kind == KeyEventKind::Release => {}
+                Event::Key(k) if pasted_char(&k).is_some() => keys.push(k),
+                other => { after = translate(other); break; }
+            }
+            if start.elapsed() > BURST_SLICE { more = true; break; }
+        }
+        self.sort_out(keys, pasting, more);
+        self.ready.extend(after);
+        Ok(self.ready.pop_front())
+    }
+
+    /// Tell typing from a paste. `more` says that the reading was cut short.
+    fn sort_out(&mut self, mut keys: Vec<KeyEvent>, pasting: bool, more: bool) {
+        // Control keys at the very end are commands, such as Ctrl-C to quit;
+        // in the middle of a paste they are colour codes.
+        let text = keys.iter().rposition(|k| !is_command(k)).map_or(0, |i| i + 1);
+        if text == 0 || !(pasting || keys.len() >= BURST) {
+            self.ready.extend(keys.into_iter().map(TuiEvent::Key));
+            return;
+        }
+        let commands = keys.split_off(text);
+        if !pasting { self.line_ends = 0; }
+        let mut out = "\n".repeat(std::mem::take(&mut self.line_ends));
+        out.extend(keys.iter().filter_map(pasted_char));
+        // A line end at the very end must not send anything, and is only
+        // kept if the paste goes on.
+        let kept = out.trim_end_matches('\n').len();
+        self.line_ends = out.len() - kept;
+        out.truncate(kept);
+        self.pasted = Some(Instant::now());
+        if !out.is_empty() { self.ready.push_back(TuiEvent::Paste(out)); }
+        if more { self.held = commands; } else { self.ready.extend(commands.into_iter().map(TuiEvent::Key)); }
+    }
+}
+
+fn is_command(k: &KeyEvent) -> bool {
+    k.modifiers.contains(KeyModifiers::CONTROL) && k.code != KeyCode::Char('j')
+}
+
+/// The character a key stands for if it is part of a paste.
+fn pasted_char(k: &KeyEvent) -> Option<char> {
+    let plain = (k.modifiers - KeyModifiers::SHIFT).is_empty();
+    match k.code {
+        KeyCode::Char(c) if plain => Some(c),
+        KeyCode::Enter if plain => Some('\n'),
+        KeyCode::Tab if plain => Some('\t'),
+        // Control characters as crossterm names them; line feed is Ctrl-J.
+        KeyCode::Char(c) if k.modifiers == KeyModifiers::CONTROL => match c {
+            'j' => Some('\n'),
+            'a'..='z' => Some((c as u8 - b'a' + 1) as char),
+            '4'..='7' => Some((c as u8 - b'4' + 0x1c) as char),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod burst_tests {
+    use super::*;
+
+    fn keys(s: &str) -> Vec<KeyEvent> {
+        s.chars().map(|c| match c {
+            '\n' => KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            '\x01'..='\x1a' => KeyEvent::new(KeyCode::Char((c as u8 - 1 + b'a') as char), KeyModifiers::CONTROL),
+            c => KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+        }).collect()
+    }
+    fn run(r: &mut EventReader, s: &str, pasting: bool, more: bool) -> Vec<String> {
+        r.sort_out(keys(s), pasting, more);
+        r.ready.drain(..).map(|e| match e {
+            TuiEvent::Paste(t) => format!("paste {t:?}"),
+            TuiEvent::Key(k) => format!("key {:?}", k.code),
+            e => format!("{e:?}"),
+        }).collect()
+    }
+
+    #[test]
+    fn typing_stays_typing() {
+        assert_eq!(run(&mut EventReader::default(), "hi\n", false, false), ["key Char('h')", "key Char('i')", "key Enter"]);
+        assert_eq!(run(&mut EventReader::default(), "\x03", true, false), ["key Char('c')"], "Ctrl-C right after a paste");
+    }
+    #[test]
+    fn a_burst_is_a_paste_and_sends_nothing() {
+        let line = "x".repeat(40);
+        assert_eq!(run(&mut EventReader::default(), &format!("{line}\n{line}\n"), false, false), [format!("paste \"{line}\\n{line}\"")]);
+    }
+    #[test]
+    fn ctrl_c_after_a_paste_quits_but_not_inside_it() {
+        let line = "x".repeat(40);
+        assert_eq!(run(&mut EventReader::default(), &format!("{line}\x034red\x03\x03"), false, false),
+            [format!("paste \"{line}\\u{{3}}4red\""), "key Char('c')".into(), "key Char('c')".into()]);
+    }
+    #[test]
+    fn slices_fit_together() {
+        let line = "x".repeat(40);
+        let mut r = EventReader::default();
+        assert_eq!(run(&mut r, &format!("{line}\n\n"), false, true), [format!("paste \"{line}\"")]);
+        assert_eq!(run(&mut r, "a\x03", true, true), ["paste \"\\n\\na\""], "the control key waits for what follows");
+        assert_eq!(r.held.len(), 1);
     }
 }
 

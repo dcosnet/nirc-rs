@@ -9,7 +9,7 @@ terminal window, laid out the way naim was: a chat area, a one-line status
 bar on top, a one-line input bar below, and a window list on the right. No
 browser engine, no JavaScript runtime.
 
-**Version:** 0.18.0
+**Version:** 0.18.1
 **License:** GPL-3.0-or-later
 **Author:** Jeremy Anderson — dcos.net
 **Repository:** https://github.com/dcosnet/nirc-rs
@@ -108,6 +108,20 @@ settings turns it off.
 `/search word` goes to the newest message in the window that contains the word;
 `/search` alone goes on to the next older one. The time of the message found is
 shown inverted. `/search -all word` lists the matches of all windows in `Status`.
+
+### Pasting, and ASCII art
+
+A paste goes into the input line and is sent with Enter, at most 4 lines at
+once, so that a wrong paste does not flood a channel. The input line holds
+4 KiB.
+
+`/art` switches ASCII art mode on: there is no limit on the lines, and the line
+holds 256 KiB. Leading spaces, empty lines and mIRC colour codes stay as they
+are, ANSI colours are removed, and a `/` or `$` in a drawing is not taken as a
+command or variable. A yellow warning in the bottom right corner shows that the
+mode is on and how much is still to be sent. Esc stops the sending, `/art off`
+ends the mode. A server can still disconnect you for sending too much at once;
+`/art 500` waits 500 milliseconds between lines.
 
 ### SOCKS5 and Tor
 
@@ -291,6 +305,7 @@ desktop notification through `notify-send` (libnotify) when it is installed.
 | `/win [N]`, `/win list`, `/win new`, `/win close [name]`, `/win name <name>` | Window management |
 | `/winlist [auto\|visible\|hidden]` | Window list visibility |
 | `/search [-all] [text]` | Find text; without text, the next older match |
+| `/art [on\|off\|ms]` | ASCII art mode: paste drawings of any size, with an optional pause between lines |
 | `/clear`, `/clearall` | Clear this window, or all |
 
 ### Channels and messages

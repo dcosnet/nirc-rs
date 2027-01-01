@@ -1,6 +1,6 @@
 [package]
 name = "nirc-rs"
-version = "0.18.0"
+version = "0.18.1"
 edition = "2021"
 description = "multi-protocol terminal chat client"
 license = "GPL-3.0-or-later"
@@ -48,7 +48,9 @@ tokio = { version = "1", features = ["full", "sync", "rt-multi-thread"] }
 futures = { version = "0.3", optional = true }
 ratatui = "0.29"
 unicode-width = "0.2"
-crossterm = "0.28"
+# use-dev-tty: the other reader takes 1024 bytes of a paste and does not see
+# the rest, nor any Ctrl-C behind it, until another key is pressed.
+crossterm = { version = "0.28", features = ["use-dev-tty"] }
 reqwest = { version = "0.12", features = ["json", "stream", "rustls-tls"], default-features = false, optional = true }
 argon2 = "0.5"
 aes-gcm = "0.10"

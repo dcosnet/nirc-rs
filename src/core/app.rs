@@ -281,6 +281,11 @@ impl Tab {
     }
 }
 
+/// Far more than anyone types and than a channel puts up with.
+pub const INPUT_LIMIT: usize = 4096;
+/// The same in ASCII art mode.
+pub const ART_LIMIT: usize = 256 * 1024;
+
 #[derive(Debug)]
 pub struct App {
     tabs: Vec<Tab>,
@@ -302,6 +307,8 @@ pub struct App {
     arrivals: u64,
     /// Ctrl-N is working through the waiting windows.
     catching_up: bool,
+    /// Bytes an input line can hold; more than that is left out.
+    pub input_limit: usize,
     /// The completion Tab made last; pressing Tab again takes the next one.
     completion: Option<Completion>,
 }
@@ -316,7 +323,7 @@ struct Completion {
 
 /// Commands Tab completes at the start of a line.
 const COMMANDS: &[&str] = &[
-    "/acceptfile", "/alias", "/away", "/bind", "/clear", "/clearall", "/close", "/connect", "/ctcp", "/deop",
+    "/acceptfile", "/alias", "/art", "/away", "/bind", "/clear", "/clearall", "/close", "/connect", "/ctcp", "/deop",
     "/disconnect", "/dm", "/echo", "/eval", "/get", "/help", "/ignore", "/image", "/info", "/invite", "/join",
     "/jump", "/jumpback", "/kick", "/kill", "/kline", "/list", "/load", "/me", "/mode", "/msg", "/names", "/network", "/nick",
     "/notice", "/op", "/oper", "/part", "/plugins", "/query", "/quit", "/raw", "/save", "/search", "/say", "/set", "/source",
@@ -339,7 +346,7 @@ impl App {
     pub fn new(nickname: String) -> Self {
         let mut highlight_nicks = HashSet::new();
         highlight_nicks.insert(nickname.to_lowercase());
-        Self { tabs: Vec::new(), active_tab: 0, tab_index: HashMap::new(), nickname, highlight_nicks, networks: Vec::new(), irc_network: None, network_nicks: HashMap::new(), arrivals: 0, catching_up: false, completion: None }
+        Self { tabs: Vec::new(), active_tab: 0, tab_index: HashMap::new(), nickname, highlight_nicks, networks: Vec::new(), irc_network: None, network_nicks: HashMap::new(), arrivals: 0, catching_up: false, input_limit: INPUT_LIMIT, completion: None }
     }
     /// Update the highlight-nick set. Called whenever the user's nickname
     /// changes or extra highlight words are added/removed. The nicks are
@@ -774,7 +781,21 @@ impl App {
         }
         missed || self.tabs[idx].messages.len() != count
     }
+    /// Insert `text` at the cursor, as much as the line can hold. Returns
+    /// how many bytes were left out.
+    pub fn insert_text(&mut self, text: &str) -> usize {
+        let room = self.input_limit.saturating_sub(self.active_tab().input.len());
+        let mut end = room.min(text.len());
+        while !text.is_char_boundary(end) { end -= 1; }
+        let tab = self.active_tab_mut();
+        tab.history_pos = None;
+        tab._history_saved_input = None;
+        tab.input.insert_str(tab.input_cursor, &text[..end]);
+        tab.input_cursor += end;
+        text.len() - end
+    }
     pub fn insert_char(&mut self, c: char) {
+        if self.active_tab().input.len() + c.len_utf8() > self.input_limit { return; }
         let tab = self.active_tab_mut();
         // Any typing while browsing history exits history mode so the
         // user's edits don't get clobbered by a subsequent Up press.
@@ -823,7 +844,7 @@ impl App {
         let input = std::mem::take(&mut tab.input);
         tab.input_cursor = 0;
         // Push non-empty input to command history.
-        if !input.is_empty() {
+        if !input.is_empty() && input.len() <= INPUT_LIMIT {
             // Deduplicate: if the last entry is identical, don't push again.
             if tab.cmd_history.front().map(|s| s.as_str()) != Some(&input) {
                 tab.cmd_history.push_front(input.clone());

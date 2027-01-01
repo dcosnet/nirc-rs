@@ -20,6 +20,8 @@ pub enum Command {
     Disconnect { protocol: Option<ProtocolType> },
     /// `/search [-all] [text]`: look for text; without it, the next older match.
     Search { all: bool, text: String },
+    /// `/art [on|off|ms]`: ASCII art mode; pastes without limits.
+    Art { arg: Option<String> },
     /// Leave one IRC network.
     DisconnectNetwork { name: String },
     /// `/network [name]`: which IRC network commands in Status go to.
@@ -279,6 +281,7 @@ pub fn parse_command(input: &str) -> Option<Command> {
             let all = args.first().is_some_and(|a| a == "-all");
             Some(Command::Search { all, text: args[usize::from(all)..].join(" ") })
         }
+        "art" => Some(Command::Art { arg: args.first().cloned() }),
         "network" => Some(Command::Network { name: args.first().cloned() }),
         "newconn" => Some(Command::NewConn { label: args.first().cloned(), protocol: args.get(1).cloned() }),
         "server" => Some(Command::Server {

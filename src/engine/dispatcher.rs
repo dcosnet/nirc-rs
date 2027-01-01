@@ -662,7 +662,7 @@ impl Dispatcher {
                 }
             }
             // Done in the UI.
-            Command::Network { .. } | Command::Search { .. } => {}
+            Command::Network { .. } | Command::Search { .. } | Command::Art { .. } => {}
             Command::Join { channel } => {
                 // Step-down dispatch: Matrix room aliases start with '!' or '#',
                 // and only when the current tab is Matrix. Everything else routes
